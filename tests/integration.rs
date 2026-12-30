@@ -1202,6 +1202,92 @@ async fn legacy_sqlite_migration_and_split_done_sse_delimiter() {
         body_res.is_err(),
         "unterminated [DONE] without blank-line delimiter must yield stream error"
     );
+
+    // 4. Unterminated finish_reason event (missing trailing blank-line delimiter) must also
+    // surface a downstream stream error.
+    struct UnterminatedFinishUpstream;
+    impl FlopUpstream for UnterminatedFinishUpstream {
+        fn health_check(&self) -> BoxFuture<'_, Result<(), UpstreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, UpstreamError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn chat_completions(
+            &self,
+            _body: Value,
+            _stream: bool,
+            _idempotency_key: &str,
+        ) -> BoxFuture<'_, Result<UpstreamReply, UpstreamError>> {
+            Box::pin(async {
+                let chunks = vec![Ok(Bytes::from(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}]}\n",
+                ))];
+                Ok(UpstreamReply::Sse(Box::pin(futures::stream::iter(chunks))))
+            })
+        }
+    }
+
+    let rpc3 = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let state3 = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc3.clone(),
+        upstream: Arc::new(UnterminatedFinishUpstream),
+    });
+    let app3 = build_router(state3);
+    let r402_3 = app3
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo3 = parse_first_challenge(r402_3.headers()[header::WWW_AUTHENTICATE].to_str().unwrap());
+    let quoted3 = challenge_amount(&echo3);
+    let tx_hash3 = "0x7777777777777777777777777777777777777777777777777777777777777777";
+    rpc3.insert(
+        tx_hash3,
+        TxReceipt {
+            transaction_hash: tx_hash3.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x32".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted3,
+                attribution_memo(&echo3.id, REALM, None),
+                0,
+            )],
+        },
+    );
+    let resp3 = app3
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    encode_credential(echo3, json!({ "type": "hash", "hash": tx_hash3 })),
+                )
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let body_res3 = axum::body::to_bytes(resp3.into_body(), 1024 * 1024).await;
+    assert!(
+        body_res3.is_err(),
+        "unterminated finish_reason event without blank-line delimiter must yield stream error"
+    );
 }
 
 #[test]

@@ -722,14 +722,20 @@ fn stream_sse_incremental(
                 let mut raw_buf = Vec::<u8>::new();
                 let mut saw_done_data = false;
                 let mut done_event_complete = false;
-                let mut saw_finish_reason = false;
+                let mut saw_finish_data = false;
+                let mut finish_event_complete = false;
                 while let Some(item) = upstream_stream.next().await {
                     match item {
                         Ok(bytes) => {
                             raw_buf.extend_from_slice(&bytes);
                             for line in drain_complete_lines(&mut raw_buf) {
-                                if saw_done_data && line.is_empty() {
-                                    done_event_complete = true;
+                                if line.is_empty() {
+                                    if saw_done_data {
+                                        done_event_complete = true;
+                                    }
+                                    if saw_finish_data {
+                                        finish_event_complete = true;
+                                    }
                                 } else if let Some(data) = line.strip_prefix("data:") {
                                     let trimmed = data.trim();
                                     if trimmed == "[DONE]" {
@@ -742,7 +748,7 @@ fn stream_sse_incremental(
                                             .and_then(Value::as_str)
                                             .is_some()
                                         {
-                                            saw_finish_reason = true;
+                                            saw_finish_data = true;
                                         }
                                     }
                                 }
@@ -767,7 +773,8 @@ fn stream_sse_incremental(
                         }
                     }
                 }
-                if !(failed || client_disconnected || done_event_complete || saw_finish_reason) {
+                if !(failed || client_disconnected || done_event_complete || finish_event_complete)
+                {
                     failed = true;
                     let _ = tx
                         .send(Err(std::io::Error::new(
