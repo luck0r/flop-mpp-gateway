@@ -206,17 +206,24 @@ pub fn normalize_chat_request_with_cap(
             }
             Some(Value::Array(parts)) => {
                 for part in parts {
-                    let ptype = part
-                        .as_object()
-                        .and_then(|p| p.get("type"))
+                    let part_obj = part.as_object().ok_or_else(|| {
+                        TranslationError::InvalidJson("content part must be a JSON object".into())
+                    })?;
+                    let ptype = part_obj
+                        .get("type")
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
-                            TranslationError::InvalidJson("content part must be an object with 'type'".into())
+                            TranslationError::InvalidJson("content part missing string 'type'".into())
                         })?;
                     if ptype != "text" {
                         return Err(TranslationError::Unsupported(format!(
                             "non-text content part '{ptype}' is not supported in v1"
                         )));
+                    }
+                    if !part_obj.get("text").is_some_and(Value::is_string) {
+                        return Err(TranslationError::InvalidJson(
+                            "text content part requires a string 'text' field".into(),
+                        ));
                     }
                 }
             }
@@ -292,18 +299,27 @@ fn flatten_text_content_strict(content: Option<&Value>) -> Result<String, Transl
         Some(Value::Array(parts)) => {
             let mut buf = String::new();
             for part in parts {
-                let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let part_obj = part.as_object().ok_or_else(|| {
+                    TranslationError::InvalidJson("content part must be a JSON object".into())
+                })?;
+                let ptype = part_obj.get("type").and_then(Value::as_str).unwrap_or("");
                 if !matches!(ptype, "text" | "input_text" | "output_text") {
                     return Err(TranslationError::Unsupported(format!(
                         "non-text content part '{ptype}' is not supported in v1"
                     )));
                 }
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
+                let text = part_obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        TranslationError::InvalidJson(
+                            "text content part requires a string 'text' field".into(),
+                        )
+                    })?;
+                if !buf.is_empty() {
+                    buf.push('\n');
                 }
+                buf.push_str(text);
             }
             Ok(buf)
         }

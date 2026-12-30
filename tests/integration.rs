@@ -950,11 +950,13 @@ async fn roborev_regressions_pricing_pre402_validation_and_recovery() {
         flop_mpp_gateway::ledger::LedgerError::DeliveryUnknown
     ));
 
-    // 5. Malformed Chat Completions messages (`[null]`, `[]`) rejected 400 BEFORE 402!
+    // 5. Malformed Chat Completions messages (`[null]`, `[]`, non-string `text`) rejected 400 BEFORE 402!
     for bad_chat in [
         r#"{"model":"qwen/qwen3-14b","messages":[null]}"#,
         r#"{"model":"qwen/qwen3-14b","messages":[]}"#,
         r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user"}]}"#,
+        r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":[{"type":"text","text":123}]}]}"#,
+        r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":[{"type":"text"}]}]}"#,
     ] {
         let resp = app
             .clone()
@@ -970,6 +972,147 @@ async fn roborev_regressions_pricing_pre402_validation_and_recovery() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_chat}");
     }
+}
+
+#[tokio::test]
+async fn legacy_sqlite_migration_and_split_done_sse_delimiter() {
+    // 1. Legacy SQLite schema without `execution_token` and with a legacy `EXECUTING` row.
+    let db_path = std::env::temp_dir().join(format!(
+        "flop_mpp_legacy_migration_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chain_id INTEGER NOT NULL,
+                tx_hash TEXT NOT NULL,
+                log_index INTEGER NOT NULL,
+                challenge_id TEXT NOT NULL UNIQUE,
+                request_digest TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                amount_base_units TEXT NOT NULL,
+                payer TEXT,
+                status TEXT NOT NULL,
+                retries_remaining INTEGER NOT NULL DEFAULT 0,
+                retry_expires_at INTEGER,
+                channel_id TEXT,
+                cumulative_amount TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(chain_id, tx_hash, log_index)
+            );
+            INSERT INTO payments (
+                chain_id, tx_hash, log_index, challenge_id, request_digest,
+                currency, amount_base_units, payer, status, retries_remaining,
+                retry_expires_at, created_at, updated_at
+            ) VALUES (42431, '0x1111', 0, 'legacy.1', 'sha-256=:xyz:', '0x20c0', '1000', NULL, 'EXECUTING', 0, NULL, 100, 100);",
+        )
+        .unwrap();
+    }
+    let migrated = PaymentLedger::open(&db_path).unwrap();
+    let err = migrated
+        .try_redeem_retry_credit("legacy.1", "sha-256=:xyz:", 200)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        flop_mpp_gateway::ledger::LedgerError::DeliveryUnknown
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+
+    // 2. Chat streaming forwards the complete `data: [DONE]\n\n` event even when split across chunks!
+    struct SplitDoneUpstream;
+    impl FlopUpstream for SplitDoneUpstream {
+        fn health_check(&self) -> BoxFuture<'_, Result<(), UpstreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, UpstreamError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn chat_completions(
+            &self,
+            _body: Value,
+            _stream: bool,
+            _idempotency_key: &str,
+        ) -> BoxFuture<'_, Result<UpstreamReply, UpstreamError>> {
+            Box::pin(async {
+                let chunks = vec![
+                    Ok(Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    )),
+                    Ok(Bytes::from("data: [DONE]\n")),
+                    Ok(Bytes::from("\n")),
+                ];
+                Ok(UpstreamReply::Sse(Box::pin(futures::stream::iter(chunks))))
+            })
+        }
+    }
+
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let state = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc.clone(),
+        upstream: Arc::new(SplitDoneUpstream),
+    });
+    let app = build_router(state);
+    let req_body = r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let r402 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo = parse_first_challenge(r402.headers()[header::WWW_AUTHENTICATE].to_str().unwrap());
+    let quoted = challenge_amount(&echo);
+    let tx_hash = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    rpc.insert(
+        tx_hash,
+        TxReceipt {
+            transaction_hash: tx_hash.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x30".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted,
+                attribution_memo(&echo.id, REALM, None),
+                0,
+            )],
+        },
+    );
+    let ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    encode_credential(echo, json!({ "type": "hash", "hash": tx_hash })),
+                )
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(ok.into_body(), 1024 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.ends_with("data: [DONE]\n\n"),
+        "expected full [DONE] SSE delimiter, got: {text:?}"
+    );
 }
 
 #[test]

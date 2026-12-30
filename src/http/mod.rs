@@ -575,12 +575,30 @@ async fn handle_paid_inference(
 
     let receipt_header = format_receipt_header(&tx_hash, &verified_challenge.id, &currency);
 
-    // 6. Transition to DISPATCHED before contacting FLOP, then execute.
-    let _ = state.ledger.mark_dispatched(
+    // 6. Durably transition to DISPATCHED BEFORE contacting FLOP so a crash cannot misclassify
+    // an already-dispatched request as pre-dispatch.
+    match state.ledger.mark_dispatched(
         &verified_challenge.id,
         execution_token,
         Utc::now().timestamp(),
-    );
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_json(
+                StatusCode::CONFLICT,
+                "payment_in_flight",
+                "payment execution ownership changed before dispatch",
+            );
+        }
+        Err(_) => {
+            return issue_retry_credit_response(
+                &state,
+                &verified_challenge.id,
+                execution_token,
+                &receipt_header,
+            );
+        }
+    }
     let upstream_reply = match state
         .upstream
         .chat_completions(upstream_body, admitted.stream, &verified_challenge.id)
@@ -702,17 +720,20 @@ fn stream_sse_incremental(
         match dialect {
             ApiDialect::ChatCompletions => {
                 let mut raw_buf = Vec::<u8>::new();
-                let mut saw_done = false;
+                let mut saw_done_data = false;
+                let mut done_event_complete = false;
                 let mut saw_finish_reason = false;
                 while let Some(item) = upstream_stream.next().await {
                     match item {
                         Ok(bytes) => {
                             raw_buf.extend_from_slice(&bytes);
                             for line in drain_complete_lines(&mut raw_buf) {
-                                if let Some(data) = line.strip_prefix("data:") {
+                                if saw_done_data && line.is_empty() {
+                                    done_event_complete = true;
+                                } else if let Some(data) = line.strip_prefix("data:") {
                                     let trimmed = data.trim();
                                     if trimmed == "[DONE]" {
-                                        saw_done = true;
+                                        saw_done_data = true;
                                     } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                                         if v.get("choices")
                                             .and_then(Value::as_array)
@@ -730,7 +751,7 @@ fn stream_sse_incremental(
                                 client_disconnected = true;
                                 break;
                             }
-                            if saw_done {
+                            if done_event_complete {
                                 break;
                             }
                         }
@@ -747,14 +768,16 @@ fn stream_sse_incremental(
                     }
                 }
                 if !failed && !client_disconnected && !raw_buf.is_empty() {
-                    let tail = String::from_utf8_lossy(&raw_buf).trim_end_matches('\r').to_owned();
+                    let tail = String::from_utf8_lossy(&raw_buf)
+                        .trim_end_matches('\r')
+                        .to_owned();
                     if let Some(data) = tail.strip_prefix("data:") {
                         if data.trim() == "[DONE]" {
-                            saw_done = true;
+                            saw_done_data = true;
                         }
                     }
                 }
-                if !(failed || client_disconnected || saw_done || saw_finish_reason) {
+                if !(failed || client_disconnected || saw_done_data || saw_finish_reason) {
                     failed = true;
                     let _ = tx
                         .send(Err(std::io::Error::new(

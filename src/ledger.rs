@@ -58,7 +58,7 @@ impl PaymentLedger {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, LedgerError> {
+    fn init(mut conn: Connection) -> Result<Self, LedgerError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -84,9 +84,38 @@ impl PaymentLedger {
                  UNIQUE(chain_id, tx_hash, log_index)
              );",
         )?;
+        Self::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn migrate(conn: &mut Connection) -> Result<(), LedgerError> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut has_exec_token = false;
+        {
+            let mut stmt = tx.prepare("PRAGMA table_info(payments)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "execution_token" {
+                    has_exec_token = true;
+                }
+            }
+        }
+        if !has_exec_token {
+            tx.execute(
+                "ALTER TABLE payments ADD COLUMN execution_token INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        tx.execute(
+            "UPDATE payments
+             SET status = 'DELIVERY_UNKNOWN', retries_remaining = 0
+             WHERE status = 'EXECUTING'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Startup crash recovery:
