@@ -891,26 +891,85 @@ async fn roborev_regressions_pricing_pre402_validation_and_recovery() {
         json!({ "type": "function", "function": { "name": "bash" } })
     );
 
-    // 4. Startup crash recovery rescues abandoned EXECUTING payments into CREDIT_AVAILABLE.
-    let claim = flop_mpp_gateway::ledger::PaymentClaim {
+    // 4. Startup crash recovery rescues pre-dispatch claims to CREDIT_AVAILABLE and marks
+    // post-dispatch claims as DELIVERY_UNKNOWN (never blindly re-dispatched!).
+    let claim_pre = flop_mpp_gateway::ledger::PaymentClaim {
         chain_id: TEMPO_MODERATO_CHAIN_ID,
         tx_hash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
         log_index: 0,
-        challenge_id: "abandoned.1".to_owned(),
+        challenge_id: "abandoned.pre".to_owned(),
         request_digest: "sha-256=:abc:".to_owned(),
         currency: TEMPO_MODERATO_PATH_USD.to_owned(),
         amount_base_units: 1000,
         payer: Some(PAYER.to_owned()),
         now_unix: 1000,
     };
-    state.ledger.claim_fresh_payment(&claim).unwrap();
-    let rescued = state.ledger.recover_abandoned_executing(2, 300, 1010).unwrap();
-    assert_eq!(rescued, 1);
-    let redeemed = state
+    let tok_pre = state.ledger.claim_fresh_payment(&claim_pre).unwrap();
+    assert_eq!(tok_pre, 1);
+
+    let claim_post = flop_mpp_gateway::ledger::PaymentClaim {
+        chain_id: TEMPO_MODERATO_CHAIN_ID,
+        tx_hash: "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_owned(),
+        log_index: 0,
+        challenge_id: "abandoned.post".to_owned(),
+        request_digest: "sha-256=:def:".to_owned(),
+        currency: TEMPO_MODERATO_PATH_USD.to_owned(),
+        amount_base_units: 1000,
+        payer: Some(PAYER.to_owned()),
+        now_unix: 1000,
+    };
+    let tok_post = state.ledger.claim_fresh_payment(&claim_post).unwrap();
+    assert!(state.ledger.mark_dispatched("abandoned.post", tok_post, 1005).unwrap());
+
+    let report = state.ledger.recover_abandoned_executing(1, 300, 1010).unwrap();
+    assert_eq!(report.pre_dispatch_credited, 1);
+    assert_eq!(report.ambiguous_marked_unknown, 1);
+
+    // Pre-dispatch claim is redeemable with incremented fenced token (2); stale token (1) cannot update it!
+    let (_, _, tok2) = state
         .ledger
-        .try_redeem_retry_credit("abandoned.1", "sha-256=:abc:", 1020)
+        .try_redeem_retry_credit("abandoned.pre", "sha-256=:abc:", 1020)
+        .unwrap()
         .unwrap();
-    assert!(redeemed.is_some());
+    assert_eq!(tok2, 2);
+    assert!(!state.ledger.mark_succeeded("abandoned.pre", 1, 1021).unwrap());
+    // When final retry fails, CreditOutcome::Exhausted is returned (no fake retry credit advertised!).
+    let outcome = state
+        .ledger
+        .mark_credit_available("abandoned.pre", tok2, 1, 1320, 1025)
+        .unwrap();
+    assert_eq!(outcome, flop_mpp_gateway::ledger::CreditOutcome::Exhausted);
+
+    // Post-dispatch abandoned claim returns DeliveryUnknown (never blindly re-executed).
+    let post_err = state
+        .ledger
+        .try_redeem_retry_credit("abandoned.post", "sha-256=:def:", 1020)
+        .unwrap_err();
+    assert!(matches!(
+        post_err,
+        flop_mpp_gateway::ledger::LedgerError::DeliveryUnknown
+    ));
+
+    // 5. Malformed Chat Completions messages (`[null]`, `[]`) rejected 400 BEFORE 402!
+    for bad_chat in [
+        r#"{"model":"qwen/qwen3-14b","messages":[null]}"#,
+        r#"{"model":"qwen/qwen3-14b","messages":[]}"#,
+        r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user"}]}"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_chat))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_chat}");
+    }
 }
 
 #[test]

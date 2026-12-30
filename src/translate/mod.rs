@@ -171,22 +171,59 @@ pub fn normalize_chat_request_with_cap(
     obj.insert("model".into(), json!(canonical_model));
     obj.insert("max_tokens".into(), json!(clamped_max_tokens));
     obj.remove("max_completion_tokens");
-    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages {
-            if let Some(m) = msg.as_object_mut() {
-                if m.get("role").and_then(Value::as_str) == Some("developer") {
-                    m.insert("role".into(), json!("system"));
+    let messages = obj
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| TranslationError::InvalidJson("missing 'messages' array".into()))?;
+    if messages.is_empty() {
+        return Err(TranslationError::InvalidJson(
+            "'messages' array must not be empty".into(),
+        ));
+    }
+    for msg in messages.iter_mut() {
+        let m = msg
+            .as_object_mut()
+            .ok_or_else(|| TranslationError::InvalidJson("each message must be a JSON object".into()))?;
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|r| matches!(*r, "system" | "developer" | "user" | "assistant" | "tool"))
+            .ok_or_else(|| {
+                TranslationError::InvalidJson("message missing valid 'role'".into())
+            })?
+            .to_owned();
+        if role == "developer" {
+            m.insert("role".into(), json!("system"));
+        }
+        match m.get("content") {
+            Some(Value::String(_)) => {}
+            Some(Value::Null) | None => {
+                if role != "assistant" || !m.get("tool_calls").is_some_and(Value::is_array) {
+                    return Err(TranslationError::InvalidJson(
+                        "message missing 'content'".into(),
+                    ));
                 }
-                if let Some(Value::Array(parts)) = m.get("content") {
-                    for part in parts {
-                        let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
-                        if ptype != "text" {
-                            return Err(TranslationError::Unsupported(format!(
-                                "non-text content part '{ptype}' is not supported in v1"
-                            )));
-                        }
+            }
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    let ptype = part
+                        .as_object()
+                        .and_then(|p| p.get("type"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            TranslationError::InvalidJson("content part must be an object with 'type'".into())
+                        })?;
+                    if ptype != "text" {
+                        return Err(TranslationError::Unsupported(format!(
+                            "non-text content part '{ptype}' is not supported in v1"
+                        )));
                     }
                 }
+            }
+            _ => {
+                return Err(TranslationError::InvalidJson(
+                    "message 'content' must be a string or content-part array".into(),
+                ));
             }
         }
     }
@@ -797,6 +834,10 @@ impl ResponsesSseTranslator {
         self.saw_done || self.finish_reason.is_some()
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     fn emit(&mut self, event: &str, mut payload: Value) -> String {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("type".into(), json!(event));
@@ -1135,6 +1176,10 @@ impl MessagesSseTranslator {
 
     pub fn is_protocol_complete(&self) -> bool {
         self.saw_done || self.finish_reason.is_some()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     pub fn emit_error(&mut self, message: &str) -> String {

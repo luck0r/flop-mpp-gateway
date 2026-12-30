@@ -37,8 +37,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.server.retry_credit_ttl_secs,
         chrono::Utc::now().timestamp(),
     )?;
-    if recovered > 0 {
-        info!(recovered, "recovered abandoned EXECUTING payments into CREDIT_AVAILABLE");
+    if recovered.pre_dispatch_credited > 0 || recovered.ambiguous_marked_unknown > 0 {
+        info!(
+            pre_dispatch_credited = recovered.pre_dispatch_credited,
+            ambiguous_marked_unknown = recovered.ambiguous_marked_unknown,
+            "recovered abandoned in-flight payments on startup"
+        );
     }
     let tempo_rpc = Arc::new(HttpTempoRpc::new(
         config.tempo.rpc_url.clone(),
