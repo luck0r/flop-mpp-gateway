@@ -1,0 +1,755 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use bytes::Bytes;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use flop_mpp_gateway::config::{
+    GatewayConfig, PricingConfig, ServerConfig, TempoConfig, UpstreamConfig, TEMPO_MACH_TOKEN,
+    TEMPO_MODERATO_CHAIN_ID, TEMPO_MODERATO_PATH_USD,
+};
+use flop_mpp_gateway::http::{build_router, AppState};
+use flop_mpp_gateway::ledger::PaymentLedger;
+use flop_mpp_gateway::mpp::{
+    attribution_memo, keccak256, verify_attribution_memo, ChallengeEcho, Credential, Receipt,
+    PAYMENT_AUTHORIZATION_HEADER, PAYMENT_RECEIPT_HEADER,
+};
+use flop_mpp_gateway::tempo::{
+    transfer_blocked_topic0, transfer_with_memo_topic0, BoxFuture, TempoError, TempoRpc, TxLog,
+    TxReceipt,
+};
+use flop_mpp_gateway::upstream::{FlopUpstream, ModelInfo, UpstreamError, UpstreamReply};
+
+const RECIPIENT: &str = "0x1111111111111111111111111111111111111111";
+const PAYER: &str = "0x2222222222222222222222222222222222222222";
+const REALM: &str = "flop-mpp.test";
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+fn test_config() -> GatewayConfig {
+    GatewayConfig {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            realm: REALM.to_owned(),
+            hmac_secret: SECRET.to_owned(),
+            sqlite_path: PathBuf::from(":memory:"),
+            max_body_bytes: 2 * 1024 * 1024,
+            challenge_ttl_secs: 120,
+            retry_credit_ttl_secs: 300,
+            max_retry_credits: 2,
+        },
+        tempo: TempoConfig {
+            chain_id: TEMPO_MODERATO_CHAIN_ID,
+            rpc_url: "https://rpc.moderato.tempo.xyz".to_owned(),
+            recipient: RECIPIENT.to_owned(),
+            primary_token: TEMPO_MODERATO_PATH_USD.to_owned(),
+            primary_token_symbol: "PATH_USD".to_owned(),
+            advertise_mach: true,
+            mach_token: TEMPO_MACH_TOKEN.to_owned(),
+            rpc_timeout_secs: 5,
+            receipt_poll_timeout_secs: 5,
+        },
+        pricing: PricingConfig {
+            default_input_micro_usd_per_1m: 500_000,
+            default_output_micro_usd_per_1m: 1_500_000,
+            spread_bps: 500,
+            min_charge_base_units: 1_000,
+            default_max_output_tokens: 1024,
+            hard_max_output_tokens: 4096,
+            models: HashMap::new(),
+        },
+        upstream: UpstreamConfig {
+            base_url: "http://127.0.0.1:3201".to_owned(),
+            api_key: None,
+            anthropic_base_url: None,
+            connect_timeout_secs: 2,
+            request_timeout_secs: 10,
+            health_cache_secs: 1,
+            internal_retries: 0,
+        },
+    }
+}
+
+struct MockTempoRpc {
+    chain_id: u64,
+    receipts: Mutex<HashMap<String, TxReceipt>>,
+}
+
+impl MockTempoRpc {
+    fn new(chain_id: u64) -> Self {
+        Self {
+            chain_id,
+            receipts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, hash: &str, receipt: TxReceipt) {
+        self.receipts
+            .lock()
+            .unwrap()
+            .insert(hash.to_ascii_lowercase(), receipt);
+    }
+}
+
+impl TempoRpc for MockTempoRpc {
+    fn chain_id(&self) -> BoxFuture<'_, Result<u64, TempoError>> {
+        let cid = self.chain_id;
+        Box::pin(async move { Ok(cid) })
+    }
+
+    fn send_raw_transaction_sync(&self, raw_tx_hex: &str) -> BoxFuture<'_, Result<TxReceipt, TempoError>> {
+        let bytes = hex::decode(raw_tx_hex.trim_start_matches("0x")).unwrap();
+        let hash = format!("0x{}", hex::encode(keccak256(&bytes)));
+        let receipt = self.receipts.lock().unwrap().get(&hash).cloned();
+        Box::pin(async move { receipt.ok_or(TempoError::ReceiptTimeout) })
+    }
+
+    fn get_transaction_receipt(&self, tx_hash: &str) -> BoxFuture<'_, Result<Option<TxReceipt>, TempoError>> {
+        let receipt = self
+            .receipts
+            .lock()
+            .unwrap()
+            .get(&tx_hash.to_ascii_lowercase())
+            .cloned();
+        Box::pin(async move { Ok(receipt) })
+    }
+}
+
+struct MockFlopUpstream {
+    healthy: AtomicBool,
+    fail_next: AtomicBool,
+    calls: AtomicUsize,
+    last_body: Mutex<Option<Value>>,
+}
+
+impl MockFlopUpstream {
+    fn new() -> Self {
+        Self {
+            healthy: AtomicBool::new(true),
+            fail_next: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            last_body: Mutex::new(None),
+        }
+    }
+}
+
+impl FlopUpstream for MockFlopUpstream {
+    fn health_check(&self) -> BoxFuture<'_, Result<(), UpstreamError>> {
+        let ok = self.healthy.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(UpstreamError::Unavailable("mock down".into()))
+            }
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, UpstreamError>> {
+        Box::pin(async move {
+            Ok(vec![ModelInfo {
+                id: "qwen/qwen3-14b".to_owned(),
+                object: "model".to_owned(),
+                owned_by: Some("flop".to_owned()),
+            }])
+        })
+    }
+
+    fn chat_completions(
+        &self,
+        body: Value,
+        stream: bool,
+        _idempotency_key: &str,
+    ) -> BoxFuture<'_, Result<UpstreamReply, UpstreamError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_body.lock().unwrap() = Some(body.clone());
+        let should_fail = self.fail_next.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if should_fail {
+                return Err(UpstreamError::HttpStatus {
+                    status: 503,
+                    retryable: true,
+                });
+            }
+            if stream {
+                let chunks = vec![
+                    Ok(Bytes::from(
+                        "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                    )),
+                    Ok(Bytes::from(
+                        "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FLOP\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}}\n\n",
+                    )),
+                    Ok(Bytes::from("data: [DONE]\n\n")),
+                ];
+                let s = futures::stream::iter(chunks);
+                Ok(UpstreamReply::Sse(Box::pin(s)))
+            } else {
+                Ok(UpstreamReply::Json(json!({
+                    "id": "chatcmpl_1",
+                    "object": "chat.completion",
+                    "model": body["model"].as_str().unwrap_or("qwen/qwen3-14b"),
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "pong from flop"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 4,
+                        "total_tokens": 14
+                    }
+                })))
+            }
+        })
+    }
+}
+
+fn pad_address_topic(addr: &str) -> String {
+    format!("0x000000000000000000000000{}", addr.trim_start_matches("0x"))
+}
+
+fn encode_u256(amount: u128) -> String {
+    format!("0x{:064x}", amount)
+}
+
+fn make_transfer_log(
+    token: &str,
+    from: &str,
+    to: &str,
+    amount: u128,
+    memo: [u8; 32],
+    log_index: u64,
+) -> TxLog {
+    TxLog {
+        address: token.to_owned(),
+        topics: vec![
+            format!("0x{}", hex::encode(transfer_with_memo_topic0())),
+            pad_address_topic(from),
+            pad_address_topic(to),
+            format!("0x{}", hex::encode(memo)),
+        ],
+        data: encode_u256(amount),
+        log_index: Some(format!("0x{:x}", log_index)),
+    }
+}
+
+fn parse_first_challenge(www_auth: &str) -> ChallengeEcho {
+    let first = www_auth
+        .split(", Payment ")
+        .next()
+        .unwrap()
+        .trim_start_matches("Payment ");
+    let mut map = HashMap::new();
+    for part in first.split(", ") {
+        if let Some((k, v)) = part.split_once('=') {
+            map.insert(k.trim(), v.trim().trim_matches('"'));
+        }
+    }
+    ChallengeEcho {
+        id: map["id"].to_owned(),
+        realm: map["realm"].to_owned(),
+        method: map["method"].to_owned(),
+        intent: map["intent"].to_owned(),
+        request: map["request"].to_owned(),
+        expires: map.get("expires").map(|s| (*s).to_owned()),
+        description: None,
+        digest: map.get("digest").map(|s| (*s).to_owned()),
+        opaque: None,
+    }
+}
+
+fn encode_credential(challenge: ChallengeEcho, payload: Value) -> String {
+    let cred = Credential {
+        challenge,
+        source: Some(PAYER.to_owned()),
+        payload,
+    };
+    format!(
+        "Payment {}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cred).unwrap())
+    )
+}
+
+fn challenge_amount(echo: &ChallengeEcho) -> u128 {
+    let raw = URL_SAFE_NO_PAD.decode(&echo.request).unwrap();
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    v["amount"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn attribution_memo_matches_nanocode_mpp_with_and_without_client_id() {
+    let m_anon = attribution_memo("chal_123", REALM, None);
+    let m_nc = attribution_memo("chal_123", REALM, Some("nc"));
+    assert_eq!(&m_anon[..4], &keccak256(b"mpp")[..4]);
+    assert_eq!(m_anon[4], 0x01);
+    assert_eq!(&m_anon[15..25], &[0u8; 10]);
+    assert_ne!(&m_nc[15..25], &[0u8; 10]);
+    assert!(verify_attribution_memo(&m_anon, "chal_123", REALM));
+    assert!(verify_attribution_memo(&m_nc, "chal_123", REALM));
+    assert!(!verify_attribution_memo(&m_nc, "chal_999", REALM));
+    assert!(!verify_attribution_memo(&m_nc, "chal_123", "other.realm"));
+}
+
+#[tokio::test]
+async fn e2e_responses_streaming_pull_and_nanocode_wire_compat() {
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let upstream = Arc::new(MockFlopUpstream::new());
+    let state = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc.clone(),
+        upstream: upstream.clone(),
+    });
+    let app = build_router(state);
+
+    // 1. Preconnect probe (`{"model":"qwen/qwen3-14b"}`) must return 402 (not 400).
+    let probe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mpp/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"qwen/qwen3-14b"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::PAYMENT_REQUIRED);
+    let www = probe.headers()[header::WWW_AUTHENTICATE].to_str().unwrap();
+    assert!(!www.contains("Payment-Authorization"), "must not advertise unsafe header");
+    assert!(www.contains(TEMPO_MODERATO_PATH_USD) || www.contains("Payment id="));
+
+    // 2. Unsupported `store: true` rejected 400 BEFORE 402.
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mpp/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen/qwen3-14b","input":"hi","store":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Real streaming Responses request with `developer` role and oversized `max_output_tokens`.
+    let req_body = json!({
+        "model": "tempo/flop/qwen/qwen3-14b",
+        "instructions": "Be concise.",
+        "input": [
+            { "role": "developer", "content": "Follow rules." },
+            { "role": "user", "content": "Say hello and call read_file" }
+        ],
+        "max_output_tokens": 999999,
+        "stream": true
+    })
+    .to_string();
+
+    let resp_402 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mpp/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_402.status(), StatusCode::PAYMENT_REQUIRED);
+    let www_auth = resp_402.headers()[header::WWW_AUTHENTICATE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let echo = parse_first_challenge(&www_auth);
+    let quoted = challenge_amount(&echo);
+
+    // Simulate Tempo batched 0x76 DEX autoswap tx where TransferWithMemo is log #2!
+    let raw_tx_bytes = b"mock-tempo-0x76-raw-tx-payload-01";
+    let raw_tx_hex = format!("0x{}", hex::encode(raw_tx_bytes));
+    let tx_hash = format!("0x{}", hex::encode(keccak256(raw_tx_bytes)));
+    let memo = attribution_memo(&echo.id, REALM, Some("nc"));
+    rpc.insert(
+        &tx_hash,
+        TxReceipt {
+            transaction_hash: tx_hash.clone(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x64".to_owned()),
+            logs: vec![
+                TxLog {
+                    address: "0xdec0000000000000000000000000000000000000".to_owned(),
+                    topics: vec!["0xdeadbeef".to_owned()],
+                    data: "0x".to_owned(),
+                    log_index: Some("0x0".to_owned()),
+                },
+                make_transfer_log(TEMPO_MODERATO_PATH_USD, PAYER, RECIPIENT, quoted, memo, 2),
+            ],
+        },
+    );
+
+    let auth_val = encode_credential(
+        echo,
+        json!({ "type": "transaction", "signature": raw_tx_hex }),
+    );
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mpp/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, auth_val)
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let receipt_hdr = resp_ok.headers()[PAYMENT_RECEIPT_HEADER].to_str().unwrap();
+    let receipt: Receipt =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(receipt_hdr).unwrap()).unwrap();
+    assert_eq!(receipt.status, "success");
+    assert_eq!(receipt.reference, tx_hash);
+
+    let body_bytes = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let sse = String::from_utf8_lossy(&body_bytes);
+    assert!(sse.contains("event: response.created"));
+    assert!(sse.contains("event: response.output_text.delta"));
+    assert!(sse.contains("event: response.function_call_arguments.delta"));
+    assert!(sse.contains("event: response.completed"));
+    assert!(sse.contains("data: [DONE]"));
+
+    // Verify upstream received clamped max_tokens (4096, not 999999) and `developer` normalized to `system`.
+    let sent = upstream.last_body.lock().unwrap().clone().unwrap();
+    assert_eq!(sent["max_tokens"], 4096);
+    assert_eq!(sent["model"], "qwen/qwen3-14b");
+    let msgs = sent["messages"].as_array().unwrap();
+    assert!(msgs.iter().all(|m| m["role"] != "developer"));
+}
+
+#[tokio::test]
+async fn adversarial_verification_and_concurrent_replay_protection() {
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let upstream = Arc::new(MockFlopUpstream::new());
+    let state = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc.clone(),
+        upstream: upstream.clone(),
+    });
+    let app = build_router(state);
+
+    let req_body = r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":"hi"}]}"#;
+    let resp_402 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo = parse_first_challenge(resp_402.headers()[header::WWW_AUTHENTICATE].to_str().unwrap());
+    let quoted = challenge_amount(&echo);
+    let memo = attribution_memo(&echo.id, REALM, None);
+
+    // A. Underpayment by 1 base unit rejected
+    let h_under = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    rpc.insert(
+        h_under,
+        TxReceipt {
+            transaction_hash: h_under.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x10".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted - 1,
+                memo,
+                0,
+            )],
+        },
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    encode_credential(echo.clone(), json!({ "type": "hash", "hash": h_under })),
+                )
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // B. TransferBlocked rejected
+    let h_blocked = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    rpc.insert(
+        h_blocked,
+        TxReceipt {
+            transaction_hash: h_blocked.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x10".to_owned()),
+            logs: vec![TxLog {
+                address: TEMPO_MODERATO_PATH_USD.to_owned(),
+                topics: vec![
+                    format!("0x{}", hex::encode(transfer_blocked_topic0())),
+                    pad_address_topic(PAYER),
+                    pad_address_topic(RECIPIENT),
+                    format!("0x{}", hex::encode(memo)),
+                ],
+                data: encode_u256(quoted),
+                log_index: Some("0x0".to_owned()),
+            }],
+        },
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    encode_credential(echo.clone(), json!({ "type": "hash", "hash": h_blocked })),
+                )
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // C. Mutated request body (bait-and-switch digest mismatch) rejected
+    let h_good = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    rpc.insert(
+        h_good,
+        TxReceipt {
+            transaction_hash: h_good.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x10".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted,
+                memo,
+                0,
+            )],
+        },
+    );
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    PAYMENT_AUTHORIZATION_HEADER,
+                    encode_credential(echo.clone(), json!({ "type": "hash", "hash": h_good })),
+                )
+                .body(Body::from(
+                    r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":"MUTATED HUGE PROMPT"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+    // D. 16-way concurrent replay race -> strictly 1 succeeds, 15 fail!
+    let cred = encode_credential(echo, json!({ "type": "hash", "hash": h_good }));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let app_c = app.clone();
+        let cred_c = cred.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = app_c
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, cred_c)
+                        .body(Body::from(req_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            resp.status()
+        }));
+    }
+    let mut ok_count = 0;
+    for h in handles {
+        if h.await.unwrap() == StatusCode::OK {
+            ok_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 1, "strictly one concurrent replay must win");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn upstream_503_issues_retry_credit_without_double_charge() {
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let upstream = Arc::new(MockFlopUpstream::new());
+    let state = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc.clone(),
+        upstream: upstream.clone(),
+    });
+    let app = build_router(state);
+
+    let req_body = r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":"ping"}]}"#;
+    let r402 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo = parse_first_challenge(r402.headers()[header::WWW_AUTHENTICATE].to_str().unwrap());
+    let quoted = challenge_amount(&echo);
+    let tx_hash = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    rpc.insert(
+        tx_hash,
+        TxReceipt {
+            transaction_hash: tx_hash.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x20".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted,
+                attribution_memo(&echo.id, REALM, None),
+                0,
+            )],
+        },
+    );
+    let cred = encode_credential(echo, json!({ "type": "hash", "hash": tx_hash }));
+
+    // Force first upstream call to fail 503 after payment is verified.
+    upstream.fail_next.store(true, Ordering::SeqCst);
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, cred.clone())
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(first.headers().contains_key(PAYMENT_RECEIPT_HEADER));
+    assert!(first.headers().contains_key("x-payment-retry-credit"));
+
+    // Identical retry succeeds for free (0 extra Tempo payment).
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, cred.clone())
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let msg_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(retry.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(msg_json["type"], "message");
+    assert_eq!(msg_json["content"][0]["text"], "pong from flop");
+
+    // Subsequent reuse after 200 is permanently rejected.
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, cred)
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn pre_402_health_gate_blocks_charging_when_flop_is_down() {
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let upstream = Arc::new(MockFlopUpstream::new());
+    upstream.healthy.store(false, Ordering::SeqCst);
+    let state = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc,
+        upstream,
+    });
+    let app = build_router(state);
+
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

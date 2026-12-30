@@ -1,0 +1,912 @@
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum TranslationError {
+    #[error("invalid JSON request: {0}")]
+    InvalidJson(String),
+    #[error("unsupported request feature: {0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiDialect {
+    ChatCompletions,
+    Responses,
+    AnthropicMessages,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdmittedRequest {
+    pub model: String,
+    pub requested_max_output: Option<u32>,
+    pub stream: bool,
+    pub is_preconnect_probe: bool,
+    pub body: Value,
+}
+
+/// Validates and admits inbound requests BEFORE issuing an HTTP 402 challenge so users never
+/// pay on-chain for malformed or unsupported requests.
+pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedRequest, TranslationError> {
+    let body: Value =
+        serde_json::from_slice(raw_body).map_err(|e| TranslationError::InvalidJson(e.to_string()))?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| TranslationError::InvalidJson("request body must be a JSON object".into()))?;
+
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && m.len() <= 256 && !m.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| TranslationError::InvalidJson("missing or invalid 'model'".into()))?
+        .to_owned();
+
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    match dialect {
+        ApiDialect::ChatCompletions => {
+            if let Some(n) = obj.get("n").and_then(Value::as_u64) {
+                if n != 1 {
+                    return Err(TranslationError::Unsupported("n != 1 is not supported in v1".into()));
+                }
+            }
+            let is_probe = obj.get("messages").is_none() && obj.len() == 1;
+            if !is_probe && !obj.get("messages").is_some_and(Value::is_array) {
+                return Err(TranslationError::InvalidJson("missing 'messages' array".into()));
+            }
+            let requested_max = obj
+                .get("max_completion_tokens")
+                .or_else(|| obj.get("max_tokens"))
+                .and_then(Value::as_u64)
+                .map(|v| v.min(u32::MAX as u64) as u32);
+            Ok(AdmittedRequest {
+                model,
+                requested_max_output: requested_max,
+                stream,
+                is_preconnect_probe: is_probe,
+                body,
+            })
+        }
+        ApiDialect::Responses => {
+            if obj.get("store").and_then(Value::as_bool) == Some(true) {
+                return Err(TranslationError::Unsupported(
+                    "store: true is not supported on stateless FLOP MPP gateway".into(),
+                ));
+            }
+            if obj.get("previous_response_id").is_some_and(|v| !v.is_null()) {
+                return Err(TranslationError::Unsupported(
+                    "previous_response_id is not supported on stateless FLOP MPP gateway".into(),
+                ));
+            }
+            if obj.get("background").and_then(Value::as_bool) == Some(true) {
+                return Err(TranslationError::Unsupported(
+                    "background: true is not supported".into(),
+                ));
+            }
+            // Handle nanocode's `Mpp::preconnect` minimal `{"model":"<id>"}` probe cleanly!
+            let is_probe = obj.get("input").is_none() && obj.len() == 1;
+            if !is_probe && obj.get("input").is_none() {
+                return Err(TranslationError::InvalidJson("missing 'input' field".into()));
+            }
+            let requested_max = obj
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(u32::MAX as u64) as u32);
+            Ok(AdmittedRequest {
+                model,
+                requested_max_output: requested_max,
+                stream,
+                is_preconnect_probe: is_probe,
+                body,
+            })
+        }
+        ApiDialect::AnthropicMessages => {
+            let is_probe = obj.get("messages").is_none() && obj.len() == 1;
+            if !is_probe && !obj.get("messages").is_some_and(Value::is_array) {
+                return Err(TranslationError::InvalidJson("missing 'messages' array".into()));
+            }
+            let requested_max = obj
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(u32::MAX as u64) as u32);
+            Ok(AdmittedRequest {
+                model,
+                requested_max_output: requested_max,
+                stream,
+                is_preconnect_probe: is_probe,
+                body,
+            })
+        }
+    }
+}
+
+pub fn normalize_chat_request_with_cap(body: &Value, clamped_max_tokens: u32) -> Value {
+    let mut obj = body.as_object().cloned().unwrap_or_default();
+    obj.insert("max_tokens".into(), json!(clamped_max_tokens));
+    obj.remove("max_completion_tokens");
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            if let Some(m) = msg.as_object_mut() {
+                if m.get("role").and_then(Value::as_str) == Some("developer") {
+                    m.insert("role".into(), json!("system"));
+                }
+            }
+        }
+    }
+    if obj.get("stream").and_then(Value::as_bool) == Some(true) {
+        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    Value::Object(obj)
+}
+
+/// Translates an OpenAI Responses API request (`/v1/responses`) into a FLOP-compatible
+/// OpenAI Chat Completions request (`/v1/chat/completions`), normalizing `developer -> system`,
+/// stripping `strict: true` (rejected by FLOP v2 miner admission), and clamping `max_tokens`.
+pub fn responses_to_chat_request(
+    body: &Value,
+    clamped_max_tokens: u32,
+) -> Result<Value, TranslationError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| TranslationError::InvalidJson("request must be an object".into()))?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TranslationError::InvalidJson("missing model".into()))?;
+    let stripped_model = model
+        .strip_prefix("tempo/flop/")
+        .or_else(|| model.strip_prefix("flop/"))
+        .unwrap_or(model);
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instructions) = obj.get("instructions").and_then(Value::as_str) {
+        if !instructions.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": instructions }));
+        }
+    }
+
+    match obj.get("input") {
+        Some(Value::String(text)) => {
+            messages.push(json!({ "role": "user", "content": text }));
+        }
+        Some(Value::Array(items)) => {
+            let mut pending_tool_calls: Vec<Value> = Vec::new();
+            let flush_tool_calls = |msgs: &mut Vec<Value>, calls: &mut Vec<Value>| {
+                if !calls.is_empty() {
+                    let taken = std::mem::take(calls);
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": taken,
+                    }));
+                }
+            };
+
+            for item in items {
+                let Some(item_obj) = item.as_object() else {
+                    continue;
+                };
+                let item_type = item_obj.get("type").and_then(Value::as_str).unwrap_or("message");
+                match item_type {
+                    "function_call" => {
+                        let call_id = item_obj
+                            .get("call_id")
+                            .or_else(|| item_obj.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let name = item_obj.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let args = item_obj
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        pending_tool_calls.push(json!({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args,
+                            }
+                        }));
+                    }
+                    "function_call_output" => {
+                        flush_tool_calls(&mut messages, &mut pending_tool_calls);
+                        let call_id = item_obj
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let output = match item_obj.get("output") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": output,
+                        }));
+                    }
+                    _ => {
+                        flush_tool_calls(&mut messages, &mut pending_tool_calls);
+                        let raw_role = item_obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let role = if raw_role == "developer" { "system" } else { raw_role };
+                        let content = flatten_text_content(item_obj.get("content"));
+                        messages.push(json!({ "role": role, "content": content }));
+                    }
+                }
+            }
+            flush_tool_calls(&mut messages, &mut pending_tool_calls);
+        }
+        _ => {
+            return Err(TranslationError::InvalidJson(
+                "'input' must be a string or array of items".into(),
+            ));
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(stripped_model));
+    out.insert("messages".into(), Value::Array(messages));
+    out.insert("max_tokens".into(), json!(clamped_max_tokens));
+
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    if stream {
+        out.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    if let Some(temp) = obj.get("temperature") {
+        out.insert("temperature".into(), temp.clone());
+    }
+    if let Some(top_p) = obj.get("top_p") {
+        out.insert("top_p".into(), top_p.clone());
+    }
+    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+        let mut chat_tools = Vec::new();
+        for tool in tools {
+            if let Some(t) = tool.as_object() {
+                if t.get("type").and_then(Value::as_str) == Some("function") {
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    let mut func = Map::new();
+                    func.insert("name".into(), json!(name));
+                    if let Some(desc) = t.get("description") {
+                        func.insert("description".into(), desc.clone());
+                    }
+                    if let Some(params) = t.get("parameters") {
+                        func.insert("parameters".into(), params.clone());
+                    }
+                    chat_tools.push(json!({
+                        "type": "function",
+                        "function": Value::Object(func),
+                    }));
+                }
+            }
+        }
+        if !chat_tools.is_empty() {
+            out.insert("tools".into(), Value::Array(chat_tools));
+        }
+    }
+    if let Some(tc) = obj.get("tool_choice") {
+        out.insert("tool_choice".into(), tc.clone());
+    }
+
+    Ok(Value::Object(out))
+}
+
+fn flatten_text_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut buf = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
+                }
+            }
+            buf
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn chat_to_responses_json(chat: &Value, model_fallback: &str) -> Value {
+    let resp_id = format!("resp_{}", Uuid::new_v4().simple());
+    let model = chat
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(model_fallback);
+    let choice = chat.get("choices").and_then(Value::as_array).and_then(|c| c.first());
+    let finish_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+    let message = choice.and_then(|c| c.get("message"));
+
+    let mut output: Vec<Value> = Vec::new();
+    if let Some(text) = message.and_then(|m| m.get("content")).and_then(Value::as_str) {
+        if !text.is_empty() {
+            output.push(json!({
+                "id": format!("msg_{}", Uuid::new_v4().simple()),
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": text,
+                    "annotations": [],
+                }]
+            }));
+        }
+    }
+    if let Some(calls) = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            let call_id = call.get("id").and_then(Value::as_str).unwrap_or("call_0");
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let arguments = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            output.push(json!({
+                "id": format!("fc_{}", Uuid::new_v4().simple()),
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }));
+        }
+    }
+
+    let prompt_tokens = chat
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = chat
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = chat
+        .get("usage")
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(prompt_tokens + completion_tokens);
+
+    let (status, incomplete_details) = if finish_reason == "length" {
+        ("incomplete", json!({ "reason": "max_output_tokens" }))
+    } else {
+        ("completed", Value::Null)
+    };
+
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "status": status,
+        "incomplete_details": incomplete_details,
+        "model": model,
+        "output": output,
+        "usage": {
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        }
+    })
+}
+
+/// Translates Anthropic `/v1/messages` request into OpenAI `/v1/chat/completions`.
+pub fn messages_to_chat_request(
+    body: &Value,
+    clamped_max_tokens: u32,
+) -> Result<Value, TranslationError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| TranslationError::InvalidJson("request must be an object".into()))?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| TranslationError::InvalidJson("missing model".into()))?;
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(sys) = obj.get("system") {
+        let sys_text = flatten_text_content(Some(sys));
+        if !sys_text.is_empty() {
+            messages.push(json!({ "role": "system", "content": sys_text }));
+        }
+    }
+
+    if let Some(src_msgs) = obj.get("messages").and_then(Value::as_array) {
+        for msg in src_msgs {
+            let Some(m) = msg.as_object() else { continue };
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            match m.get("content") {
+                Some(Value::String(s)) => {
+                    messages.push(json!({ "role": role, "content": s }));
+                }
+                Some(Value::Array(blocks)) => {
+                    let mut text_buf = String::new();
+                    let mut tool_calls = Vec::new();
+                    for b in blocks {
+                        let btype = b.get("type").and_then(Value::as_str).unwrap_or("text");
+                        match btype {
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    if !text_buf.is_empty() {
+                                        text_buf.push('\n');
+                                    }
+                                    text_buf.push_str(t);
+                                }
+                            }
+                            "tool_use" => {
+                                let id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
+                                let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let args = b
+                                    .get("input")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "{}".to_owned());
+                                tool_calls.push(json!({
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": args }
+                                }));
+                            }
+                            "tool_result" => {
+                                let id = b
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("toolu_0");
+                                let content = flatten_text_content(b.get("content"));
+                                messages.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": id,
+                                    "content": content,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": if text_buf.is_empty() { Value::Null } else { json!(text_buf) },
+                            "tool_calls": tool_calls,
+                        }));
+                    } else if !text_buf.is_empty() {
+                        messages.push(json!({ "role": role, "content": text_buf }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(model));
+    out.insert("messages".into(), Value::Array(messages));
+    out.insert("max_tokens".into(), json!(clamped_max_tokens));
+    let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    if stream {
+        out.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+        let chat_tools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t.get("name")?.as_str()?;
+                let mut func = Map::new();
+                func.insert("name".into(), json!(name));
+                if let Some(desc) = t.get("description") {
+                    func.insert("description".into(), desc.clone());
+                }
+                if let Some(schema) = t.get("input_schema") {
+                    func.insert("parameters".into(), schema.clone());
+                }
+                Some(json!({ "type": "function", "function": Value::Object(func) }))
+            })
+            .collect();
+        if !chat_tools.is_empty() {
+            out.insert("tools".into(), Value::Array(chat_tools));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+pub fn chat_to_messages_json(chat: &Value, model_fallback: &str) -> Value {
+    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    let model = chat
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(model_fallback);
+    let choice = chat.get("choices").and_then(Value::as_array).and_then(|c| c.first());
+    let finish_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+    let message = choice.and_then(|c| c.get("message"));
+
+    let mut content: Vec<Value> = Vec::new();
+    if let Some(text) = message.and_then(|m| m.get("content")).and_then(Value::as_str) {
+        if !text.is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+    }
+    if let Some(calls) = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            let id = call.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let args_str = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let input: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+            content.push(json!({
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": input,
+            }));
+        }
+    }
+
+    let stop_reason = match finish_reason {
+        "tool_calls" => "tool_use",
+        "length" => "max_tokens",
+        _ => "end_turn",
+    };
+    let in_tok = chat
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let out_tok = chat
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    json!({
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": Value::Null,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+        }
+    })
+}
+
+/// Stateful SSE transducer: converts OpenAI Chat Completions `data: {...}` chunks
+/// into strict OpenAI Responses API SSE events (`response.created` .. `response.completed`).
+pub struct ResponsesSseTranslator {
+    resp_id: String,
+    model: String,
+    msg_id: String,
+    started: bool,
+    text_opened: bool,
+    text_buf: String,
+    tool_calls: BTreeMap<usize, ToolAcc>,
+    seq: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    finish_reason: String,
+    finished: bool,
+}
+
+struct ToolAcc {
+    item_id: String,
+    call_id: String,
+    name: String,
+    args: String,
+    output_index: usize,
+}
+
+impl ResponsesSseTranslator {
+    pub fn new(model: String) -> Self {
+        Self {
+            resp_id: format!("resp_{}", Uuid::new_v4().simple()),
+            model,
+            msg_id: format!("msg_{}", Uuid::new_v4().simple()),
+            started: false,
+            text_opened: false,
+            text_buf: String::new(),
+            tool_calls: BTreeMap::new(),
+            seq: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            finish_reason: "stop".to_owned(),
+            finished: false,
+        }
+    }
+
+    fn emit(&mut self, event: &str, mut payload: Value) -> String {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("type".into(), json!(event));
+            obj.insert("sequence_number".into(), json!(self.seq));
+        }
+        self.seq += 1;
+        format!("event: {event}\ndata: {payload}\n\n")
+    }
+
+    pub fn push_chat_data_line(&mut self, data: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.started {
+            self.started = true;
+            let base = json!({
+                "id": self.resp_id,
+                "object": "response",
+                "status": "in_progress",
+                "model": self.model,
+                "output": [],
+            });
+            out.push(self.emit("response.created", json!({ "response": base.clone() })));
+            out.push(self.emit("response.in_progress", json!({ "response": base })));
+        }
+
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" {
+            out.extend(self.finish());
+            return out;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+            return out;
+        };
+        if let Some(usage) = chunk.get("usage") {
+            if let Some(i) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.input_tokens = i;
+            }
+            if let Some(o) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.output_tokens = o;
+            }
+        }
+        let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return out;
+        };
+        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = fr.to_owned();
+        }
+        let Some(delta) = choice.get("delta") else {
+            return out;
+        };
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                if !self.text_opened {
+                    self.text_opened = true;
+                    out.push(self.emit(
+                        "response.output_item.added",
+                        json!({
+                            "output_index": 0,
+                            "item": {
+                                "id": self.msg_id,
+                                "type": "message",
+                                "status": "in_progress",
+                                "role": "assistant",
+                                "content": [],
+                            }
+                        }),
+                    ));
+                    out.push(self.emit(
+                        "response.content_part.added",
+                        json!({
+                            "item_id": self.msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "part": { "type": "output_text", "text": "", "annotations": [] }
+                        }),
+                    ));
+                }
+                self.text_buf.push_str(text);
+                out.push(self.emit(
+                    "response.output_text.delta",
+                    json!({
+                        "item_id": self.msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": text,
+                    }),
+                ));
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let is_new = !self.tool_calls.contains_key(&idx);
+                if is_new {
+                    let output_index = usize::from(self.text_opened) + self.tool_calls.len();
+                    let call_id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    let name = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let item_id = format!("fc_{}", Uuid::new_v4().simple());
+                    self.tool_calls.insert(
+                        idx,
+                        ToolAcc {
+                            item_id: item_id.clone(),
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            args: String::new(),
+                            output_index,
+                        },
+                    );
+                    out.push(self.emit(
+                        "response.output_item.added",
+                        json!({
+                            "output_index": output_index,
+                            "item": {
+                                "id": item_id,
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": "",
+                            }
+                        }),
+                    ));
+                }
+                if let Some(arg_delta) = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    if !arg_delta.is_empty() {
+                        if let Some(acc) = self.tool_calls.get_mut(&idx) {
+                            acc.args.push_str(arg_delta);
+                            let item_id = acc.item_id.clone();
+                            let output_index = acc.output_index;
+                            out.push(self.emit(
+                                "response.function_call_arguments.delta",
+                                json!({
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "delta": arg_delta,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = Vec::new();
+        let mut output_items = Vec::new();
+        if self.text_opened {
+            let text = self.text_buf.clone();
+            let msg_id = self.msg_id.clone();
+            out.push(self.emit(
+                "response.output_text.done",
+                json!({
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": text,
+                }),
+            ));
+            out.push(self.emit(
+                "response.content_part.done",
+                json!({
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": { "type": "output_text", "text": text, "annotations": [] }
+                }),
+            ));
+            let msg_item = json!({
+                "id": msg_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text, "annotations": [] }]
+            });
+            out.push(self.emit(
+                "response.output_item.done",
+                json!({ "output_index": 0, "item": msg_item.clone() }),
+            ));
+            output_items.push(msg_item);
+        }
+
+        let tools: Vec<(String, String, String, String, usize)> = self
+            .tool_calls
+            .values()
+            .map(|a| {
+                (
+                    a.item_id.clone(),
+                    a.call_id.clone(),
+                    a.name.clone(),
+                    a.args.clone(),
+                    a.output_index,
+                )
+            })
+            .collect();
+        for (item_id, call_id, name, args, output_index) in tools {
+            out.push(self.emit(
+                "response.function_call_arguments.done",
+                json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "arguments": args,
+                }),
+            ));
+            let fc_item = json!({
+                "id": item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args,
+            });
+            out.push(self.emit(
+                "response.output_item.done",
+                json!({ "output_index": output_index, "item": fc_item.clone() }),
+            ));
+            output_items.push(fc_item);
+        }
+
+        let status = if self.finish_reason == "length" {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        out.push(self.emit(
+            "response.completed",
+            json!({
+                "response": {
+                    "id": self.resp_id,
+                    "object": "response",
+                    "status": status,
+                    "model": self.model,
+                    "output": output_items,
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": self.output_tokens,
+                        "total_tokens": self.input_tokens + self.output_tokens,
+                    }
+                }
+            }),
+        ));
+        out.push("data: [DONE]\n\n".to_owned());
+        out
+    }
+}
