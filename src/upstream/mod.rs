@@ -177,11 +177,37 @@ impl FlopUpstream for FlopHttpUpstream {
                         let status = resp.status();
                         if status.is_success() {
                             if stream {
-                                use futures::TryStreamExt;
-                                let byte_stream = resp
-                                    .bytes_stream()
-                                    .map_err(|e| UpstreamError::Stream(e.to_string()));
-                                return Ok(UpstreamReply::Sse(Box::pin(byte_stream)));
+                                use futures::{StreamExt, TryStreamExt};
+                                let mut byte_stream = Box::pin(
+                                    resp.bytes_stream()
+                                        .map_err(|e| UpstreamError::Stream(e.to_string())),
+                                );
+                                // Buffer the first non-empty chunk BEFORE committing HTTP 200
+                                // downstream so an immediate stream error or empty body routes
+                                // cleanly through retry-credit recovery.
+                                let first_chunk = loop {
+                                    match byte_stream.next().await {
+                                        Some(Ok(b)) if b.is_empty() => continue,
+                                        Some(Ok(b)) => break Ok(b),
+                                        Some(Err(e)) => break Err(e),
+                                        None => {
+                                            break Err(UpstreamError::Stream(
+                                                "upstream returned empty SSE stream".into(),
+                                            ))
+                                        }
+                                    }
+                                };
+                                match first_chunk {
+                                    Ok(first) => {
+                                        let combined = futures::stream::once(async move { Ok(first) })
+                                            .chain(byte_stream);
+                                        return Ok(UpstreamReply::Sse(Box::pin(combined)));
+                                    }
+                                    Err(err) => {
+                                        last_err = Some(err);
+                                        continue;
+                                    }
+                                }
                             } else {
                                 let json_val: Value = resp
                                     .json()

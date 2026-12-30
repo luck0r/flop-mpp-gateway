@@ -67,7 +67,6 @@ fn test_config() -> GatewayConfig {
         upstream: UpstreamConfig {
             base_url: "http://127.0.0.1:3201".to_owned(),
             api_key: None,
-            anthropic_base_url: None,
             connect_timeout_secs: 2,
             request_timeout_secs: 10,
             health_cache_secs: 1,
@@ -752,4 +751,209 @@ async fn pre_402_health_gate_blocks_charging_when_flop_is_down() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn roborev_regressions_pricing_pre402_validation_and_recovery() {
+    let mut cfg = test_config();
+    cfg.pricing.models.insert(
+        "premium/model".to_owned(),
+        flop_mpp_gateway::config::ModelTariff {
+            input_micro_usd_per_1m: 10_000_000,
+            output_micro_usd_per_1m: 20_000_000,
+            max_output_tokens: Some(256),
+        },
+    );
+    let rpc = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let upstream = Arc::new(MockFlopUpstream::new());
+    let ledger = PaymentLedger::open_in_memory().unwrap();
+    let state = Arc::new(AppState {
+        config: cfg,
+        ledger,
+        tempo_rpc: rpc.clone(),
+        upstream: upstream.clone(),
+    });
+    let app = build_router(state.clone());
+
+    // 1. Prefixed alias `tempo/flop/premium/model` must quote at the canonical premium tariff, not default!
+    let r_alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"tempo/flop/premium/model","input":"hello","max_output_tokens":1000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_alias.status(), StatusCode::PAYMENT_REQUIRED);
+    let r_canon = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"premium/model","input":"hello","max_output_tokens":1000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let amt_alias = challenge_amount(&parse_first_challenge(
+        r_alias.headers()[header::WWW_AUTHENTICATE].to_str().unwrap(),
+    ));
+    let amt_canon = challenge_amount(&parse_first_challenge(
+        r_canon.headers()[header::WWW_AUTHENTICATE].to_str().unwrap(),
+    ));
+    // Both must use the canonical premium tariff (~6300 micro-USD, vs 1000 default min_charge).
+    // The prefixed body is 11 bytes longer so its conservative byte-based input estimate is >= canonical.
+    assert!(amt_alias >= 6000, "must use premium tariff, got {amt_alias}");
+    assert!(amt_canon >= 6000, "canonical must use premium tariff, got {amt_canon}");
+    assert!(amt_alias >= amt_canon && amt_alias - amt_canon <= 100);
+
+    // 2. `input: null` and non-text image blocks must fail 400 BEFORE 402!
+    for bad_body in [
+        r#"{"model":"qwen/qwen3-14b","input":null}"#,
+        r#"{"model":"qwen/qwen3-14b","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://x/y.png"}]}]}"#,
+        r#"{"model":"qwen/qwen3-14b","input":"hi","tool_choice":{"type":"unknown"}}"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
+    }
+
+    // 3. Messages request translates tool_choice + stop_sequences + temperature and rejects image blocks pre-402!
+    let bad_msg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen/qwen3-14b","messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_msg.status(), StatusCode::BAD_REQUEST);
+
+    let translated_msg = flop_mpp_gateway::translate::messages_to_chat_request(
+        &json!({
+            "model": "qwen/qwen3-14b",
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "stop_sequences": ["END"],
+            "tool_choice": { "type": "tool", "name": "read_file" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+        "qwen/qwen3-14b",
+        512,
+    )
+    .unwrap();
+    assert_eq!(translated_msg["temperature"], 0.2);
+    assert_eq!(translated_msg["top_p"], 0.9);
+    assert_eq!(translated_msg["stop"], json!(["END"]));
+    assert_eq!(
+        translated_msg["tool_choice"],
+        json!({ "type": "function", "function": { "name": "read_file" } })
+    );
+
+    let translated_resp = flop_mpp_gateway::translate::responses_to_chat_request(
+        &json!({
+            "model": "qwen/qwen3-14b",
+            "input": "hi",
+            "tool_choice": { "type": "function", "name": "bash" }
+        }),
+        "qwen/qwen3-14b",
+        512,
+    )
+    .unwrap();
+    assert_eq!(
+        translated_resp["tool_choice"],
+        json!({ "type": "function", "function": { "name": "bash" } })
+    );
+
+    // 4. Startup crash recovery rescues abandoned EXECUTING payments into CREDIT_AVAILABLE.
+    let claim = flop_mpp_gateway::ledger::PaymentClaim {
+        chain_id: TEMPO_MODERATO_CHAIN_ID,
+        tx_hash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+        log_index: 0,
+        challenge_id: "abandoned.1".to_owned(),
+        request_digest: "sha-256=:abc:".to_owned(),
+        currency: TEMPO_MODERATO_PATH_USD.to_owned(),
+        amount_base_units: 1000,
+        payer: Some(PAYER.to_owned()),
+        now_unix: 1000,
+    };
+    state.ledger.claim_fresh_payment(&claim).unwrap();
+    let rescued = state.ledger.recover_abandoned_executing(2, 300, 1010).unwrap();
+    assert_eq!(rescued, 1);
+    let redeemed = state
+        .ledger
+        .try_redeem_retry_credit("abandoned.1", "sha-256=:abc:", 1020)
+        .unwrap();
+    assert!(redeemed.is_some());
+}
+
+#[test]
+fn roborev_regressions_sse_tool_order_incomplete_and_messages_tools() {
+    use flop_mpp_gateway::translate::{MessagesSseTranslator, ResponsesSseTranslator};
+
+    // Tool call BEFORE text must allocate distinct output indices (0 for tool, 1 for text)
+    // and length finish_reason must emit `response.incomplete` with incomplete_details.
+    let mut rt = ResponsesSseTranslator::new("qwen/qwen3-14b".to_owned());
+    let mut evts = Vec::new();
+    evts.extend(rt.push_chat_data_line(
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+    ));
+    evts.extend(rt.push_chat_data_line(
+        r#"{"choices":[{"index":0,"delta":{"content":"hello 🚀"},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#,
+    ));
+    assert!(rt.is_protocol_complete());
+    evts.extend(rt.push_chat_data_line("[DONE]"));
+    let joined = evts.join("");
+    assert!(joined.contains("event: response.incomplete"));
+    assert!(joined.contains("max_output_tokens"));
+    assert!(joined.contains("\"output_index\":0"));
+    assert!(joined.contains("\"output_index\":1"));
+    assert!(joined.contains("hello 🚀"));
+
+    // Premature EOF without finish_reason or [DONE] must NOT be protocol-complete.
+    let mut rt2 = ResponsesSseTranslator::new("qwen/qwen3-14b".to_owned());
+    let _ = rt2.push_chat_data_line(r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#);
+    assert!(!rt2.is_protocol_complete());
+
+    // MessagesSseTranslator must stream tool_use blocks + input_json_delta + stop_reason + usage.
+    let mut mt = MessagesSseTranslator::new("qwen/qwen3-14b".to_owned());
+    let mut mevts = Vec::new();
+    mevts.extend(mt.push_chat_data_line(
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"read_file","arguments":"{\"p\":"}}]}}]}"#,
+    ));
+    mevts.extend(mt.push_chat_data_line(
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#,
+    ));
+    mevts.extend(mt.push_chat_data_line("[DONE]"));
+    let mjoined = mevts.join("");
+    assert!(mjoined.contains("\"type\":\"tool_use\""));
+    assert!(mjoined.contains("\"type\":\"input_json_delta\""));
+    assert!(mjoined.contains("\"stop_reason\":\"tool_use\""));
+    assert!(mjoined.contains("\"output_tokens\":7"));
 }

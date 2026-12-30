@@ -32,6 +32,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let config = GatewayConfig::from_file(&cli.config)?;
     let ledger = PaymentLedger::open(&config.server.sqlite_path)?;
+    let recovered = ledger.recover_abandoned_executing(
+        config.server.max_retry_credits,
+        config.server.retry_credit_ttl_secs,
+        chrono::Utc::now().timestamp(),
+    )?;
+    if recovered > 0 {
+        info!(recovered, "recovered abandoned EXECUTING payments into CREDIT_AVAILABLE");
+    }
     let tempo_rpc = Arc::new(HttpTempoRpc::new(
         config.tempo.rpc_url.clone(),
         Duration::from_secs(config.tempo.rpc_timeout_secs),

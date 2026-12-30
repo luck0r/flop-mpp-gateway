@@ -41,8 +41,6 @@ hard_max_output_tokens = 8192
 base_url = "http://127.0.0.1:3201"
 # Optional bearer token if targeting FLOP broker or authenticated agent-proxy
 # api_key = "your-broker-key"
-# Optional separate Anthropic-compatible local proxy (`flop launch claude --pay wallet`)
-# anthropic_base_url = "http://127.0.0.1:3202"
 connect_timeout_secs = 5
 request_timeout_secs = 120
 health_cache_secs = 5

@@ -28,6 +28,14 @@ pub struct AdmittedRequest {
     pub body: Value,
 }
 
+pub fn canonical_model_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("tempo/flop/")
+        .or_else(|| trimmed.strip_prefix("flop/"))
+        .unwrap_or(trimmed)
+}
+
 /// Validates and admits inbound requests BEFORE issuing an HTTP 402 challenge so users never
 /// pay on-chain for malformed or unsupported requests.
 pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedRequest, TranslationError> {
@@ -37,10 +45,10 @@ pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedReq
         .as_object()
         .ok_or_else(|| TranslationError::InvalidJson("request body must be a JSON object".into()))?;
 
-    let model = obj
+    let raw_model = obj
         .get("model")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(canonical_model_name)
         .filter(|m| !m.is_empty() && m.len() <= 256 && !m.bytes().any(|b| b.is_ascii_control()))
         .ok_or_else(|| TranslationError::InvalidJson("missing or invalid 'model'".into()))?
         .to_owned();
@@ -64,7 +72,7 @@ pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedReq
                 .and_then(Value::as_u64)
                 .map(|v| v.min(u32::MAX as u64) as u32);
             Ok(AdmittedRequest {
-                model,
+                model: raw_model,
                 requested_max_output: requested_max,
                 stream,
                 is_preconnect_probe: is_probe,
@@ -87,17 +95,24 @@ pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedReq
                     "background: true is not supported".into(),
                 ));
             }
-            // Handle nanocode's `Mpp::preconnect` minimal `{"model":"<id>"}` probe cleanly!
+            // Handle nanocode's `Mpp::preconnect` minimal `{"model":"<id>"}` probe cleanly.
             let is_probe = obj.get("input").is_none() && obj.len() == 1;
-            if !is_probe && obj.get("input").is_none() {
-                return Err(TranslationError::InvalidJson("missing 'input' field".into()));
+            if !is_probe {
+                match obj.get("input") {
+                    Some(Value::String(_)) | Some(Value::Array(_)) => {}
+                    _ => {
+                        return Err(TranslationError::InvalidJson(
+                            "'input' must be a string or array of items".into(),
+                        ));
+                    }
+                }
             }
             let requested_max = obj
                 .get("max_output_tokens")
                 .and_then(Value::as_u64)
                 .map(|v| v.min(u32::MAX as u64) as u32);
             Ok(AdmittedRequest {
-                model,
+                model: raw_model,
                 requested_max_output: requested_max,
                 stream,
                 is_preconnect_probe: is_probe,
@@ -114,7 +129,7 @@ pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedReq
                 .and_then(Value::as_u64)
                 .map(|v| v.min(u32::MAX as u64) as u32);
             Ok(AdmittedRequest {
-                model,
+                model: raw_model,
                 requested_max_output: requested_max,
                 stream,
                 is_preconnect_probe: is_probe,
@@ -124,8 +139,36 @@ pub fn admit_request(dialect: ApiDialect, raw_body: &[u8]) -> Result<AdmittedReq
     }
 }
 
-pub fn normalize_chat_request_with_cap(body: &Value, clamped_max_tokens: u32) -> Value {
-    let mut obj = body.as_object().cloned().unwrap_or_default();
+/// Validates and translates the full inbound request into the upstream FLOP Chat Completions
+/// payload BEFORE issuing a 402 challenge or settling payment.
+pub fn build_upstream_chat_request(
+    dialect: ApiDialect,
+    admitted: &AdmittedRequest,
+    clamped_max_tokens: u32,
+) -> Result<Value, TranslationError> {
+    match dialect {
+        ApiDialect::ChatCompletions => {
+            normalize_chat_request_with_cap(&admitted.body, &admitted.model, clamped_max_tokens)
+        }
+        ApiDialect::Responses => {
+            responses_to_chat_request(&admitted.body, &admitted.model, clamped_max_tokens)
+        }
+        ApiDialect::AnthropicMessages => {
+            messages_to_chat_request(&admitted.body, &admitted.model, clamped_max_tokens)
+        }
+    }
+}
+
+pub fn normalize_chat_request_with_cap(
+    body: &Value,
+    canonical_model: &str,
+    clamped_max_tokens: u32,
+) -> Result<Value, TranslationError> {
+    let mut obj = body
+        .as_object()
+        .cloned()
+        .ok_or_else(|| TranslationError::InvalidJson("request must be an object".into()))?;
+    obj.insert("model".into(), json!(canonical_model));
     obj.insert("max_tokens".into(), json!(clamped_max_tokens));
     obj.remove("max_completion_tokens");
     if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
@@ -134,33 +177,115 @@ pub fn normalize_chat_request_with_cap(body: &Value, clamped_max_tokens: u32) ->
                 if m.get("role").and_then(Value::as_str) == Some("developer") {
                     m.insert("role".into(), json!("system"));
                 }
+                if let Some(Value::Array(parts)) = m.get("content") {
+                    for part in parts {
+                        let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                        if ptype != "text" {
+                            return Err(TranslationError::Unsupported(format!(
+                                "non-text content part '{ptype}' is not supported in v1"
+                            )));
+                        }
+                    }
+                }
             }
         }
     }
     if obj.get("stream").and_then(Value::as_bool) == Some(true) {
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    Value::Object(obj)
+    Ok(Value::Object(obj))
+}
+
+fn translate_responses_tool_choice(tc: &Value) -> Result<Value, TranslationError> {
+    match tc {
+        Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(json!(s)),
+        Value::Object(obj) => {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "function" {
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("function").and_then(|f| f.get("name")))
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| {
+                        TranslationError::InvalidJson("function tool_choice requires 'name'".into())
+                    })?;
+                Ok(json!({ "type": "function", "function": { "name": name } }))
+            } else {
+                Err(TranslationError::Unsupported(format!(
+                    "unsupported Responses tool_choice type '{kind}'"
+                )))
+            }
+        }
+        _ => Err(TranslationError::Unsupported(
+            "unsupported Responses tool_choice".into(),
+        )),
+    }
+}
+
+fn translate_messages_tool_choice(tc: &Value) -> Result<Value, TranslationError> {
+    let obj = tc
+        .as_object()
+        .ok_or_else(|| TranslationError::InvalidJson("Messages tool_choice must be an object".into()))?;
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "auto" => Ok(json!("auto")),
+        "any" => Ok(json!("required")),
+        "none" => Ok(json!("none")),
+        "tool" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    TranslationError::InvalidJson("Messages tool_choice type 'tool' requires 'name'".into())
+                })?;
+            Ok(json!({ "type": "function", "function": { "name": name } }))
+        }
+        other => Err(TranslationError::Unsupported(format!(
+            "unsupported Messages tool_choice type '{other}'"
+        ))),
+    }
+}
+
+fn flatten_text_content_strict(content: Option<&Value>) -> Result<String, TranslationError> {
+    match content {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut buf = String::new();
+            for part in parts {
+                let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(ptype, "text" | "input_text" | "output_text") {
+                    return Err(TranslationError::Unsupported(format!(
+                        "non-text content part '{ptype}' is not supported in v1"
+                    )));
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(text);
+                }
+            }
+            Ok(buf)
+        }
+        _ => Err(TranslationError::InvalidJson(
+            "message content must be a string or content-part array".into(),
+        )),
+    }
 }
 
 /// Translates an OpenAI Responses API request (`/v1/responses`) into a FLOP-compatible
-/// OpenAI Chat Completions request (`/v1/chat/completions`), normalizing `developer -> system`,
-/// stripping `strict: true` (rejected by FLOP v2 miner admission), and clamping `max_tokens`.
+/// OpenAI Chat Completions request (`/v1/chat/completions`).
 pub fn responses_to_chat_request(
     body: &Value,
+    canonical_model: &str,
     clamped_max_tokens: u32,
 ) -> Result<Value, TranslationError> {
     let obj = body
         .as_object()
         .ok_or_else(|| TranslationError::InvalidJson("request must be an object".into()))?;
-    let model = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TranslationError::InvalidJson("missing model".into()))?;
-    let stripped_model = model
-        .strip_prefix("tempo/flop/")
-        .or_else(|| model.strip_prefix("flop/"))
-        .unwrap_or(model);
 
     let mut messages: Vec<Value> = Vec::new();
     if let Some(instructions) = obj.get("instructions").and_then(Value::as_str) {
@@ -187,9 +312,9 @@ pub fn responses_to_chat_request(
             };
 
             for item in items {
-                let Some(item_obj) = item.as_object() else {
-                    continue;
-                };
+                let item_obj = item.as_object().ok_or_else(|| {
+                    TranslationError::InvalidJson("input array items must be JSON objects".into())
+                })?;
                 let item_type = item_obj.get("type").and_then(Value::as_str).unwrap_or("message");
                 match item_type {
                     "function_call" => {
@@ -229,12 +354,17 @@ pub fn responses_to_chat_request(
                             "content": output,
                         }));
                     }
-                    _ => {
+                    "message" => {
                         flush_tool_calls(&mut messages, &mut pending_tool_calls);
                         let raw_role = item_obj.get("role").and_then(Value::as_str).unwrap_or("user");
                         let role = if raw_role == "developer" { "system" } else { raw_role };
-                        let content = flatten_text_content(item_obj.get("content"));
+                        let content = flatten_text_content_strict(item_obj.get("content"))?;
                         messages.push(json!({ "role": role, "content": content }));
+                    }
+                    other => {
+                        return Err(TranslationError::Unsupported(format!(
+                            "unsupported Responses input item type '{other}'"
+                        )));
                     }
                 }
             }
@@ -248,7 +378,7 @@ pub fn responses_to_chat_request(
     }
 
     let mut out = Map::new();
-    out.insert("model".into(), json!(stripped_model));
+    out.insert("model".into(), json!(canonical_model));
     out.insert("messages".into(), Value::Array(messages));
     out.insert("max_tokens".into(), json!(clamped_max_tokens));
 
@@ -266,52 +396,42 @@ pub fn responses_to_chat_request(
     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
         let mut chat_tools = Vec::new();
         for tool in tools {
-            if let Some(t) = tool.as_object() {
-                if t.get("type").and_then(Value::as_str) == Some("function") {
-                    let name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                    let mut func = Map::new();
-                    func.insert("name".into(), json!(name));
-                    if let Some(desc) = t.get("description") {
-                        func.insert("description".into(), desc.clone());
-                    }
-                    if let Some(params) = t.get("parameters") {
-                        func.insert("parameters".into(), params.clone());
-                    }
-                    chat_tools.push(json!({
-                        "type": "function",
-                        "function": Value::Object(func),
-                    }));
-                }
+            let t = tool
+                .as_object()
+                .ok_or_else(|| TranslationError::InvalidJson("tool entry must be an object".into()))?;
+            let ttype = t.get("type").and_then(Value::as_str).unwrap_or("");
+            if ttype != "function" {
+                return Err(TranslationError::Unsupported(format!(
+                    "unsupported Responses tool type '{ttype}'"
+                )));
             }
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| TranslationError::InvalidJson("function tool missing 'name'".into()))?;
+            let mut func = Map::new();
+            func.insert("name".into(), json!(name));
+            if let Some(desc) = t.get("description") {
+                func.insert("description".into(), desc.clone());
+            }
+            if let Some(params) = t.get("parameters") {
+                func.insert("parameters".into(), params.clone());
+            }
+            chat_tools.push(json!({
+                "type": "function",
+                "function": Value::Object(func),
+            }));
         }
         if !chat_tools.is_empty() {
             out.insert("tools".into(), Value::Array(chat_tools));
         }
     }
-    if let Some(tc) = obj.get("tool_choice") {
-        out.insert("tool_choice".into(), tc.clone());
+    if let Some(tc) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        out.insert("tool_choice".into(), translate_responses_tool_choice(tc)?);
     }
 
     Ok(Value::Object(out))
-}
-
-fn flatten_text_content(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => {
-            let mut buf = String::new();
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
-                }
-            }
-            buf
-        }
-        _ => String::new(),
-    }
 }
 
 pub fn chat_to_responses_json(chat: &Value, model_fallback: &str) -> Value {
@@ -407,94 +527,105 @@ pub fn chat_to_responses_json(chat: &Value, model_fallback: &str) -> Value {
     })
 }
 
-/// Translates Anthropic `/v1/messages` request into OpenAI `/v1/chat/completions`.
+/// Translates Anthropic `/v1/messages` request into OpenAI `/v1/chat/completions`,
+/// preserving sampling parameters (`temperature`, `top_p`, `stop_sequences` -> `stop`) and
+/// `tool_choice`, and rejecting unsupported non-text blocks pre-402.
 pub fn messages_to_chat_request(
     body: &Value,
+    canonical_model: &str,
     clamped_max_tokens: u32,
 ) -> Result<Value, TranslationError> {
     let obj = body
         .as_object()
         .ok_or_else(|| TranslationError::InvalidJson("request must be an object".into()))?;
-    let model = obj
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TranslationError::InvalidJson("missing model".into()))?;
 
     let mut messages: Vec<Value> = Vec::new();
     if let Some(sys) = obj.get("system") {
-        let sys_text = flatten_text_content(Some(sys));
+        let sys_text = flatten_text_content_strict(Some(sys))?;
         if !sys_text.is_empty() {
             messages.push(json!({ "role": "system", "content": sys_text }));
         }
     }
 
-    if let Some(src_msgs) = obj.get("messages").and_then(Value::as_array) {
-        for msg in src_msgs {
-            let Some(m) = msg.as_object() else { continue };
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            match m.get("content") {
-                Some(Value::String(s)) => {
-                    messages.push(json!({ "role": role, "content": s }));
-                }
-                Some(Value::Array(blocks)) => {
-                    let mut text_buf = String::new();
-                    let mut tool_calls = Vec::new();
-                    for b in blocks {
-                        let btype = b.get("type").and_then(Value::as_str).unwrap_or("text");
-                        match btype {
-                            "text" => {
-                                if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                    if !text_buf.is_empty() {
-                                        text_buf.push('\n');
-                                    }
-                                    text_buf.push_str(t);
+    let src_msgs = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| TranslationError::InvalidJson("missing 'messages' array".into()))?;
+    for msg in src_msgs {
+        let m = msg
+            .as_object()
+            .ok_or_else(|| TranslationError::InvalidJson("message entry must be an object".into()))?;
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        match m.get("content") {
+            Some(Value::String(s)) => {
+                messages.push(json!({ "role": role, "content": s }));
+            }
+            Some(Value::Array(blocks)) => {
+                let mut text_buf = String::new();
+                let mut tool_calls = Vec::new();
+                for b in blocks {
+                    let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                if !text_buf.is_empty() {
+                                    text_buf.push('\n');
                                 }
+                                text_buf.push_str(t);
                             }
-                            "tool_use" => {
-                                let id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
-                                let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                let args = b
-                                    .get("input")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "{}".to_owned());
-                                tool_calls.push(json!({
-                                    "id": id,
-                                    "type": "function",
-                                    "function": { "name": name, "arguments": args }
-                                }));
-                            }
-                            "tool_result" => {
-                                let id = b
-                                    .get("tool_use_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("toolu_0");
-                                let content = flatten_text_content(b.get("content"));
-                                messages.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": id,
-                                    "content": content,
-                                }));
-                            }
-                            _ => {}
+                        }
+                        "tool_use" => {
+                            let id = b.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let args = b
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_owned());
+                            tool_calls.push(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            }));
+                        }
+                        "tool_result" => {
+                            let id = b
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("toolu_0");
+                            let content = flatten_text_content_strict(b.get("content"))?;
+                            messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "content": content,
+                            }));
+                        }
+                        other => {
+                            return Err(TranslationError::Unsupported(format!(
+                                "unsupported Messages content block type '{other}'"
+                            )));
                         }
                     }
-                    if !tool_calls.is_empty() {
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": if text_buf.is_empty() { Value::Null } else { json!(text_buf) },
-                            "tool_calls": tool_calls,
-                        }));
-                    } else if !text_buf.is_empty() {
-                        messages.push(json!({ "role": role, "content": text_buf }));
-                    }
                 }
-                _ => {}
+                if !tool_calls.is_empty() {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": if text_buf.is_empty() { Value::Null } else { json!(text_buf) },
+                        "tool_calls": tool_calls,
+                    }));
+                } else if !text_buf.is_empty() {
+                    messages.push(json!({ "role": role, "content": text_buf }));
+                }
+            }
+            _ => {
+                return Err(TranslationError::InvalidJson(
+                    "message content must be a string or block array".into(),
+                ));
             }
         }
     }
 
     let mut out = Map::new();
-    out.insert("model".into(), json!(model));
+    out.insert("model".into(), json!(canonical_model));
     out.insert("messages".into(), Value::Array(messages));
     out.insert("max_tokens".into(), json!(clamped_max_tokens));
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -502,25 +633,39 @@ pub fn messages_to_chat_request(
     if stream {
         out.insert("stream_options".into(), json!({ "include_usage": true }));
     }
+    if let Some(temp) = obj.get("temperature") {
+        out.insert("temperature".into(), temp.clone());
+    }
+    if let Some(top_p) = obj.get("top_p") {
+        out.insert("top_p".into(), top_p.clone());
+    }
+    if let Some(stops) = obj.get("stop_sequences") {
+        out.insert("stop".into(), stops.clone());
+    }
     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
-        let chat_tools: Vec<Value> = tools
-            .iter()
-            .filter_map(|t| {
-                let name = t.get("name")?.as_str()?;
-                let mut func = Map::new();
-                func.insert("name".into(), json!(name));
-                if let Some(desc) = t.get("description") {
-                    func.insert("description".into(), desc.clone());
-                }
-                if let Some(schema) = t.get("input_schema") {
-                    func.insert("parameters".into(), schema.clone());
-                }
-                Some(json!({ "type": "function", "function": Value::Object(func) }))
-            })
-            .collect();
+        let mut chat_tools = Vec::new();
+        for t in tools {
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| TranslationError::InvalidJson("tool missing 'name'".into()))?;
+            let mut func = Map::new();
+            func.insert("name".into(), json!(name));
+            if let Some(desc) = t.get("description") {
+                func.insert("description".into(), desc.clone());
+            }
+            if let Some(schema) = t.get("input_schema") {
+                func.insert("parameters".into(), schema.clone());
+            }
+            chat_tools.push(json!({ "type": "function", "function": Value::Object(func) }));
+        }
         if !chat_tools.is_empty() {
             out.insert("tools".into(), Value::Array(chat_tools));
         }
+    }
+    if let Some(tc) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        out.insert("tool_choice".into(), translate_messages_tool_choice(tc)?);
     }
     Ok(Value::Object(out))
 }
@@ -602,19 +747,21 @@ pub fn chat_to_messages_json(chat: &Value, model_fallback: &str) -> Value {
 }
 
 /// Stateful SSE transducer: converts OpenAI Chat Completions `data: {...}` chunks
-/// into strict OpenAI Responses API SSE events (`response.created` .. `response.completed`).
+/// into strict OpenAI Responses API SSE events.
 pub struct ResponsesSseTranslator {
     resp_id: String,
     model: String,
     msg_id: String,
     started: bool,
-    text_opened: bool,
+    text_output_index: Option<usize>,
     text_buf: String,
+    next_output_index: usize,
     tool_calls: BTreeMap<usize, ToolAcc>,
     seq: u64,
     input_tokens: u64,
     output_tokens: u64,
-    finish_reason: String,
+    finish_reason: Option<String>,
+    saw_done: bool,
     finished: bool,
 }
 
@@ -633,15 +780,21 @@ impl ResponsesSseTranslator {
             model,
             msg_id: format!("msg_{}", Uuid::new_v4().simple()),
             started: false,
-            text_opened: false,
+            text_output_index: None,
             text_buf: String::new(),
+            next_output_index: 0,
             tool_calls: BTreeMap::new(),
             seq: 0,
             input_tokens: 0,
             output_tokens: 0,
-            finish_reason: "stop".to_owned(),
+            finish_reason: None,
+            saw_done: false,
             finished: false,
         }
+    }
+
+    pub fn is_protocol_complete(&self) -> bool {
+        self.saw_done || self.finish_reason.is_some()
     }
 
     fn emit(&mut self, event: &str, mut payload: Value) -> String {
@@ -651,6 +804,25 @@ impl ResponsesSseTranslator {
         }
         self.seq += 1;
         format!("event: {event}\ndata: {payload}\n\n")
+    }
+
+    pub fn emit_failed(&mut self, message: &str) -> String {
+        self.finished = true;
+        self.emit(
+            "response.failed",
+            json!({
+                "response": {
+                    "id": self.resp_id,
+                    "object": "response",
+                    "status": "failed",
+                    "model": self.model,
+                    "error": {
+                        "code": "upstream_stream_interrupted",
+                        "message": message,
+                    }
+                }
+            }),
+        )
     }
 
     pub fn push_chat_data_line(&mut self, data: &str) -> Vec<String> {
@@ -670,6 +842,7 @@ impl ResponsesSseTranslator {
 
         let trimmed = data.trim();
         if trimmed == "[DONE]" {
+            self.saw_done = true;
             out.extend(self.finish());
             return out;
         }
@@ -692,44 +865,50 @@ impl ResponsesSseTranslator {
             return out;
         };
         if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.finish_reason = fr.to_owned();
+            self.finish_reason = Some(fr.to_owned());
         }
         let Some(delta) = choice.get("delta") else {
             return out;
         };
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             if !text.is_empty() {
-                if !self.text_opened {
-                    self.text_opened = true;
-                    out.push(self.emit(
-                        "response.output_item.added",
-                        json!({
-                            "output_index": 0,
-                            "item": {
-                                "id": self.msg_id,
-                                "type": "message",
-                                "status": "in_progress",
-                                "role": "assistant",
-                                "content": [],
-                            }
-                        }),
-                    ));
-                    out.push(self.emit(
-                        "response.content_part.added",
-                        json!({
-                            "item_id": self.msg_id,
-                            "output_index": 0,
-                            "content_index": 0,
-                            "part": { "type": "output_text", "text": "", "annotations": [] }
-                        }),
-                    ));
-                }
+                let output_index = match self.text_output_index {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = self.next_output_index;
+                        self.next_output_index += 1;
+                        self.text_output_index = Some(idx);
+                        out.push(self.emit(
+                            "response.output_item.added",
+                            json!({
+                                "output_index": idx,
+                                "item": {
+                                    "id": self.msg_id,
+                                    "type": "message",
+                                    "status": "in_progress",
+                                    "role": "assistant",
+                                    "content": [],
+                                }
+                            }),
+                        ));
+                        out.push(self.emit(
+                            "response.content_part.added",
+                            json!({
+                                "item_id": self.msg_id,
+                                "output_index": idx,
+                                "content_index": 0,
+                                "part": { "type": "output_text", "text": "", "annotations": [] }
+                            }),
+                        ));
+                        idx
+                    }
+                };
                 self.text_buf.push_str(text);
                 out.push(self.emit(
                     "response.output_text.delta",
                     json!({
                         "item_id": self.msg_id,
-                        "output_index": 0,
+                        "output_index": output_index,
                         "content_index": 0,
                         "delta": text,
                     }),
@@ -741,7 +920,8 @@ impl ResponsesSseTranslator {
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let is_new = !self.tool_calls.contains_key(&idx);
                 if is_new {
-                    let output_index = usize::from(self.text_opened) + self.tool_calls.len();
+                    let output_index = self.next_output_index;
+                    self.next_output_index += 1;
                     let call_id = tc
                         .get("id")
                         .and_then(Value::as_str)
@@ -811,15 +991,16 @@ impl ResponsesSseTranslator {
         }
         self.finished = true;
         let mut out = Vec::new();
-        let mut output_items = Vec::new();
-        if self.text_opened {
+        let mut ordered_items: BTreeMap<usize, Value> = BTreeMap::new();
+
+        if let Some(text_idx) = self.text_output_index {
             let text = self.text_buf.clone();
             let msg_id = self.msg_id.clone();
             out.push(self.emit(
                 "response.output_text.done",
                 json!({
                     "item_id": msg_id,
-                    "output_index": 0,
+                    "output_index": text_idx,
                     "content_index": 0,
                     "text": text,
                 }),
@@ -828,7 +1009,7 @@ impl ResponsesSseTranslator {
                 "response.content_part.done",
                 json!({
                     "item_id": msg_id,
-                    "output_index": 0,
+                    "output_index": text_idx,
                     "content_index": 0,
                     "part": { "type": "output_text", "text": text, "annotations": [] }
                 }),
@@ -842,9 +1023,9 @@ impl ResponsesSseTranslator {
             });
             out.push(self.emit(
                 "response.output_item.done",
-                json!({ "output_index": 0, "item": msg_item.clone() }),
+                json!({ "output_index": text_idx, "item": msg_item.clone() }),
             ));
-            output_items.push(msg_item);
+            ordered_items.insert(text_idx, msg_item);
         }
 
         let tools: Vec<(String, String, String, String, usize)> = self
@@ -881,21 +1062,28 @@ impl ResponsesSseTranslator {
                 "response.output_item.done",
                 json!({ "output_index": output_index, "item": fc_item.clone() }),
             ));
-            output_items.push(fc_item);
+            ordered_items.insert(output_index, fc_item);
         }
 
-        let status = if self.finish_reason == "length" {
-            "incomplete"
+        let output_items: Vec<Value> = ordered_items.into_values().collect();
+        let is_length = self.finish_reason.as_deref() == Some("length");
+        let (event_name, status, incomplete_details) = if is_length {
+            (
+                "response.incomplete",
+                "incomplete",
+                json!({ "reason": "max_output_tokens" }),
+            )
         } else {
-            "completed"
+            ("response.completed", "completed", Value::Null)
         };
         out.push(self.emit(
-            "response.completed",
+            event_name,
             json!({
                 "response": {
                     "id": self.resp_id,
                     "object": "response",
                     "status": status,
+                    "incomplete_details": incomplete_details,
                     "model": self.model,
                     "output": output_items,
                     "usage": {
@@ -907,6 +1095,236 @@ impl ResponsesSseTranslator {
             }),
         ));
         out.push("data: [DONE]\n\n".to_owned());
+        out
+    }
+}
+
+/// Stateful SSE transducer: converts OpenAI Chat Completions chunks into Anthropic Messages SSE
+/// events (`message_start`, `content_block_start`/`delta`/`stop` for both `text` and `tool_use`,
+/// `message_delta` with stop_reason + usage, `message_stop`).
+pub struct MessagesSseTranslator {
+    msg_id: String,
+    model: String,
+    started: bool,
+    text_block_index: Option<usize>,
+    next_block_index: usize,
+    tool_blocks: BTreeMap<usize, usize>,
+    input_tokens: u64,
+    output_tokens: u64,
+    finish_reason: Option<String>,
+    saw_done: bool,
+    finished: bool,
+}
+
+impl MessagesSseTranslator {
+    pub fn new(model: String) -> Self {
+        Self {
+            msg_id: format!("msg_{}", Uuid::new_v4().simple()),
+            model,
+            started: false,
+            text_block_index: None,
+            next_block_index: 0,
+            tool_blocks: BTreeMap::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            finish_reason: None,
+            saw_done: false,
+            finished: false,
+        }
+    }
+
+    pub fn is_protocol_complete(&self) -> bool {
+        self.saw_done || self.finish_reason.is_some()
+    }
+
+    pub fn emit_error(&mut self, message: &str) -> String {
+        self.finished = true;
+        format!(
+            "event: error\ndata: {}\n\n",
+            json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": message }
+            })
+        )
+    }
+
+    fn ensure_started(&mut self, out: &mut Vec<String>) {
+        if !self.started {
+            self.started = true;
+            out.push(format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": self.msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": self.model,
+                        "content": [],
+                        "stop_reason": Value::Null,
+                        "stop_sequence": Value::Null,
+                        "usage": {
+                            "input_tokens": self.input_tokens,
+                            "output_tokens": 0,
+                        }
+                    }
+                })
+            ));
+        }
+    }
+
+    pub fn push_chat_data_line(&mut self, data: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.ensure_started(&mut out);
+
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" {
+            self.saw_done = true;
+            out.extend(self.finish());
+            return out;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+            return out;
+        };
+        if let Some(usage) = chunk.get("usage") {
+            if let Some(i) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.input_tokens = i;
+            }
+            if let Some(o) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.output_tokens = o;
+            }
+        }
+        let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return out;
+        };
+        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(fr.to_owned());
+        }
+        let Some(delta) = choice.get("delta") else {
+            return out;
+        };
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                let idx = match self.text_block_index {
+                    Some(i) => i,
+                    None => {
+                        let i = self.next_block_index;
+                        self.next_block_index += 1;
+                        self.text_block_index = Some(i);
+                        out.push(format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({
+                                "type": "content_block_start",
+                                "index": i,
+                                "content_block": { "type": "text", "text": "" }
+                            })
+                        ));
+                        i
+                    }
+                };
+                out.push(format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": { "type": "text_delta", "text": text }
+                    })
+                ));
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let block_idx = match self.tool_blocks.get(&tc_idx).copied() {
+                    Some(b) => b,
+                    None => {
+                        let b = self.next_block_index;
+                        self.next_block_index += 1;
+                        self.tool_blocks.insert(tc_idx, b);
+                        let id = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("toolu_{tc_idx}"));
+                        let name = tc
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        out.push(format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({
+                                "type": "content_block_start",
+                                "index": b,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": id,
+                                    "name": name,
+                                    "input": {}
+                                }
+                            })
+                        ));
+                        b
+                    }
+                };
+                if let Some(args) = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    if !args.is_empty() {
+                        out.push(format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": { "type": "input_json_delta", "partial_json": args }
+                            })
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = Vec::new();
+        self.ensure_started(&mut out);
+
+        for idx in 0..self.next_block_index {
+            out.push(format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({ "type": "content_block_stop", "index": idx })
+            ));
+        }
+
+        let stop_reason = match self.finish_reason.as_deref() {
+            Some("tool_calls") => "tool_use",
+            Some("length") => "max_tokens",
+            _ if !self.tool_blocks.is_empty() => "tool_use",
+            _ => "end_turn",
+        };
+        out.push(format!(
+            "event: message_delta\ndata: {}\n\n",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
+                "usage": {
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": self.output_tokens,
+                }
+            })
+        ));
+        out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned());
         out
     }
 }

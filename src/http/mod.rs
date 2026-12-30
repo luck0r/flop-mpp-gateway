@@ -19,12 +19,14 @@ use crate::mpp::{
     PAYMENT_AUTHORIZATION_HEADER, PAYMENT_RECEIPT_HEADER,
 };
 use crate::pricing::quote_request;
-use crate::tempo::{extract_payload_mode, settle_charge_via_rpc, PaymentSubmission, TempoError, TempoRpc};
-use crate::translate::{
-    admit_request, chat_to_messages_json, chat_to_responses_json, messages_to_chat_request,
-    normalize_chat_request_with_cap, responses_to_chat_request, ApiDialect, ResponsesSseTranslator,
+use crate::tempo::{
+    extract_payload_mode, settle_charge_via_rpc, PaymentSubmission, TempoError, TempoRpc,
 };
-use crate::upstream::{FlopUpstream, UpstreamReply};
+use crate::translate::{
+    admit_request, build_upstream_chat_request, chat_to_messages_json, chat_to_responses_json,
+    ApiDialect, MessagesSseTranslator, ResponsesSseTranslator,
+};
+use crate::upstream::{ByteStream, FlopUpstream, UpstreamReply};
 
 pub const RETRY_CREDIT_HEADER: &str = "X-Payment-Retry-Credit";
 
@@ -266,10 +268,7 @@ fn build_402_response(
         header::WWW_AUTHENTICATE,
         HeaderValue::from_str(&challenges.join(", ")).expect("valid WWW-Authenticate header"),
     );
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (
         StatusCode::PAYMENT_REQUIRED,
         resp_headers,
@@ -285,6 +284,59 @@ fn build_402_response(
         .into_response()
 }
 
+fn issue_retry_credit_response(
+    state: &AppState,
+    challenge_id: &str,
+    receipt_header: &str,
+) -> Response {
+    let now2 = Utc::now().timestamp();
+    let credit_persisted = state
+        .ledger
+        .mark_credit_available(
+            challenge_id,
+            state.config.server.max_retry_credits,
+            now2 + state.config.server.retry_credit_ttl_secs as i64,
+            now2,
+        )
+        .is_ok();
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        HeaderName::from_static("payment-receipt"),
+        HeaderValue::from_str(receipt_header).expect("valid receipt header"),
+    );
+    resp_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    if credit_persisted {
+        resp_headers.insert(
+            HeaderName::from_static("x-payment-retry-credit"),
+            HeaderValue::from_str(challenge_id).expect("valid credit header"),
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            resp_headers,
+            Json(json!({
+                "error": {
+                    "code": "upstream_unavailable_retry_credit_issued",
+                    "message": "FLOP upstream failed before output; retry identical request with the same payment credential at no extra cost",
+                    "retry_credit_id": challenge_id,
+                }
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        resp_headers,
+        Json(json!({
+            "error": {
+                "code": "upstream_unavailable_credit_persistence_failed",
+                "message": "FLOP upstream failed and retry credit could not be persisted; contact operator with payment receipt reference",
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn handle_paid_inference(
     state: Arc<AppState>,
     dialect: ApiDialect,
@@ -292,7 +344,7 @@ async fn handle_paid_inference(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
-    // 1. Pre-402 request admission: reject invalid or unsupported payloads BEFORE asking for payment.
+    // 1. Pre-402 request admission & canonical model resolution.
     let admitted = match admit_request(dialect, &raw_body) {
         Ok(a) => a,
         Err(e) => return error_json(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
@@ -304,9 +356,21 @@ async fn handle_paid_inference(
         &raw_body,
         admitted.requested_max_output,
     );
+
+    // 2. Complete all fallible request validation & translation BEFORE issuing 402 or settling
+    // payment, so customers never pay for a request that fails translation.
+    let prepared_upstream_body = if admitted.is_preconnect_probe {
+        None
+    } else {
+        match build_upstream_chat_request(dialect, &admitted, quote.clamped_max_output_tokens) {
+            Ok(b) => Some(b),
+            Err(e) => return error_json(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
+        }
+    };
+
     let digest = request_digest("POST", path, &raw_body);
 
-    // 2. Check inbound MPP credential header (`Authorization: Payment` or `Payment-Authorization`).
+    // 3. Check inbound MPP credential header (`Authorization: Payment` or `Payment-Authorization`).
     let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let pay_auth_header = headers
         .get(PAYMENT_AUTHORIZATION_HEADER)
@@ -314,7 +378,6 @@ async fn handle_paid_inference(
     let token = match extract_payment_token(auth_header, pay_auth_header) {
         Ok(Some(t)) => t,
         Ok(None) => {
-            // Pre-402 health gate: never ask users to pay if FLOP upstream is dead.
             if !admitted.is_preconnect_probe && state.upstream.health_check().await.is_err() {
                 return error_json(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -327,13 +390,13 @@ async fn handle_paid_inference(
         Err(e) => return error_json(StatusCode::BAD_REQUEST, "invalid_credential", &e.to_string()),
     };
 
-    if admitted.is_preconnect_probe {
+    let Some(upstream_body) = prepared_upstream_body else {
         return error_json(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "missing inference input",
         );
-    }
+    };
 
     let credential = match decode_credential(&token) {
         Ok(c) => c,
@@ -343,9 +406,7 @@ async fn handle_paid_inference(
     let now_unix = Utc::now().timestamp();
     let accepted_tokens = state.config.accepted_tokens();
 
-    // 3. Verify HMAC-signed challenge & request digest binding.
-    // First verify allowing expiry so an existing retry credit can be redeemed cleanly even if
-    // the original 402 quote window has passed.
+    // 4. Verify HMAC-signed challenge & request digest binding.
     let verified_challenge = match verify_challenge_echo(
         state.config.server.hmac_secret.as_bytes(),
         &state.config.server.realm,
@@ -365,10 +426,16 @@ async fn handle_paid_inference(
                 "request body does not match signed payment challenge digest",
             );
         }
-        Err(e) => return error_json(StatusCode::PAYMENT_REQUIRED, "invalid_challenge", &e.to_string()),
+        Err(e) => {
+            return error_json(
+                StatusCode::PAYMENT_REQUIRED,
+                "invalid_challenge",
+                &e.to_string(),
+            )
+        }
     };
 
-    // 4. Retry-credit fast path OR fresh Tempo verification + atomic SQLite WAL replay claim.
+    // 5. Retry-credit fast path OR fresh Tempo verification + atomic SQLite WAL replay claim.
     let (tx_hash, currency) = match state.ledger.try_redeem_retry_credit(
         &verified_challenge.id,
         &digest,
@@ -386,12 +453,17 @@ async fn handle_paid_inference(
             let submission = match extract_payload_mode(&credential.payload) {
                 Ok(s) => s,
                 Err(e) => {
-                    return error_json(StatusCode::BAD_REQUEST, "invalid_payment_payload", &e.to_string())
+                    return error_json(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_payment_payload",
+                        &e.to_string(),
+                    )
                 }
             };
-            // Pre-check replay BEFORE broadcasting a pull tx to save gas/RPC work.
             let pre_hash = match &submission {
-                PaymentSubmission::PullRawTx { precomputed_hash, .. } => precomputed_hash.as_str(),
+                PaymentSubmission::PullRawTx {
+                    precomputed_hash, ..
+                } => precomputed_hash.as_str(),
                 PaymentSubmission::PushHash { tx_hash } => tx_hash,
             };
             if state
@@ -407,7 +479,9 @@ async fn handle_paid_inference(
             }
 
             let verified_payment =
-                match settle_charge_via_rpc(state.tempo_rpc.as_ref(), submission, &verified_challenge).await {
+                match settle_charge_via_rpc(state.tempo_rpc.as_ref(), submission, &verified_challenge)
+                    .await
+                {
                     Ok(vp) => vp,
                     Err(TempoError::TransferBlocked) => {
                         return error_json(
@@ -468,32 +542,17 @@ async fn handle_paid_inference(
             );
         }
         Err(e) => {
-            return error_json(StatusCode::PAYMENT_REQUIRED, "retry_credit_unavailable", &e.to_string());
-        }
-    };
-
-    // 5. Translate inbound dialect into FLOP-compatible Chat Completions request with clamped max_tokens.
-    let upstream_body = match dialect {
-        ApiDialect::ChatCompletions => {
-            normalize_chat_request_with_cap(&admitted.body, quote.clamped_max_output_tokens)
-        }
-        ApiDialect::Responses => {
-            match responses_to_chat_request(&admitted.body, quote.clamped_max_output_tokens) {
-                Ok(b) => b,
-                Err(e) => return error_json(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
-            }
-        }
-        ApiDialect::AnthropicMessages => {
-            match messages_to_chat_request(&admitted.body, quote.clamped_max_output_tokens) {
-                Ok(b) => b,
-                Err(e) => return error_json(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
-            }
+            return error_json(
+                StatusCode::PAYMENT_REQUIRED,
+                "retry_credit_unavailable",
+                &e.to_string(),
+            );
         }
     };
 
     let receipt_header = format_receipt_header(&tx_hash, &verified_challenge.id, &currency);
 
-    // 6. Dispatch to FLOP upstream; on pre-first-byte failure, convert to retry credit (zero double-charge).
+    // 6. Dispatch to FLOP upstream; on pre-first-byte failure, convert to retry credit.
     let upstream_reply = match state
         .upstream
         .chat_completions(upstream_body, admitted.stream, &verified_challenge.id)
@@ -501,35 +560,7 @@ async fn handle_paid_inference(
     {
         Ok(r) => r,
         Err(_) => {
-            let now2 = Utc::now().timestamp();
-            let _ = state.ledger.mark_credit_available(
-                &verified_challenge.id,
-                state.config.server.max_retry_credits,
-                now2 + state.config.server.retry_credit_ttl_secs as i64,
-                now2,
-            );
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(
-                HeaderName::from_static("payment-receipt"),
-                HeaderValue::from_str(&receipt_header).expect("valid receipt header"),
-            );
-            resp_headers.insert(
-                HeaderName::from_static("x-payment-retry-credit"),
-                HeaderValue::from_str(&verified_challenge.id).expect("valid credit header"),
-            );
-            resp_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                resp_headers,
-                Json(json!({
-                    "error": {
-                        "code": "upstream_unavailable_retry_credit_issued",
-                        "message": "FLOP upstream failed before output; retry identical request with the same payment credential at no extra cost",
-                        "retry_credit_id": verified_challenge.id,
-                    }
-                })),
-            )
-                .into_response();
+            return issue_retry_credit_response(&state, &verified_challenge.id, &receipt_header);
         }
     };
 
@@ -552,7 +583,27 @@ async fn handle_paid_inference(
             };
             (StatusCode::OK, out_headers, Json(translated)).into_response()
         }
-        UpstreamReply::Sse(stream) => {
+        UpstreamReply::Sse(mut stream) => {
+            // Prime the first non-empty chunk BEFORE committing HTTP 200 downstream so an
+            // immediate upstream error or empty stream yields a retry credit instead of losing
+            // the user's payment.
+            let first_chunk = loop {
+                match stream.next().await {
+                    Some(Ok(b)) if b.is_empty() => continue,
+                    Some(Ok(b)) => break Some(b),
+                    Some(Err(_)) | None => break None,
+                }
+            };
+            let Some(first) = first_chunk else {
+                return issue_retry_credit_response(
+                    &state,
+                    &verified_challenge.id,
+                    &receipt_header,
+                );
+            };
+            let primed_stream: ByteStream =
+                Box::pin(futures::stream::once(async move { Ok(first) }).chain(stream));
+
             out_headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
@@ -561,7 +612,8 @@ async fn handle_paid_inference(
             let state_clone = Arc::clone(&state);
             let model = admitted.model.clone();
 
-            let body_stream = stream_sse_incremental(dialect, model, challenge_id, state_clone, stream);
+            let body_stream =
+                stream_sse_incremental(dialect, model, challenge_id, state_clone, primed_stream);
 
             let mut resp = Response::new(Body::from_stream(body_stream));
             *resp.status_mut() = StatusCode::OK;
@@ -573,22 +625,63 @@ async fn handle_paid_inference(
     }
 }
 
+/// Extracts complete newline-delimited lines from a raw byte buffer so multi-byte UTF-8
+/// codepoints split across network chunks are never corrupted by premature decoding.
+fn drain_complete_lines(raw_buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+        if line_bytes.last() == Some(&b'\n') {
+            line_bytes.pop();
+        }
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    }
+    lines
+}
+
 fn stream_sse_incremental(
     dialect: ApiDialect,
     model: String,
     challenge_id: String,
     state: Arc<AppState>,
-    mut upstream_stream: crate::upstream::ByteStream,
+    mut upstream_stream: ByteStream,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     tokio::spawn(async move {
         let mut failed = false;
+        let mut client_disconnected = false;
+
         match dialect {
             ApiDialect::ChatCompletions => {
+                let mut raw_buf = Vec::<u8>::new();
+                let mut saw_terminal = false;
                 while let Some(item) = upstream_stream.next().await {
                     match item {
                         Ok(bytes) => {
+                            raw_buf.extend_from_slice(&bytes);
+                            for line in drain_complete_lines(&mut raw_buf) {
+                                if let Some(data) = line.strip_prefix("data:") {
+                                    let trimmed = data.trim();
+                                    if trimmed == "[DONE]" {
+                                        saw_terminal = true;
+                                    } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                        if v.get("choices")
+                                            .and_then(Value::as_array)
+                                            .and_then(|c| c.first())
+                                            .and_then(|c| c.get("finish_reason"))
+                                            .and_then(Value::as_str)
+                                            .is_some()
+                                        {
+                                            saw_terminal = true;
+                                        }
+                                    }
+                                }
+                            }
                             if tx.send(Ok(bytes)).await.is_err() {
+                                client_disconnected = true;
                                 break;
                             }
                         }
@@ -598,21 +691,23 @@ fn stream_sse_incremental(
                         }
                     }
                 }
+                if !failed && !client_disconnected && !saw_terminal {
+                    failed = true;
+                }
             }
             ApiDialect::Responses => {
                 let mut translator = ResponsesSseTranslator::new(model);
-                let mut line_buf = String::new();
-                while let Some(item) = upstream_stream.next().await {
+                let mut raw_buf = Vec::<u8>::new();
+                'outer: while let Some(item) = upstream_stream.next().await {
                     match item {
                         Ok(chunk) => {
-                            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                            while let Some(pos) = line_buf.find('\n') {
-                                let line = line_buf[..pos].trim_end_matches('\r').to_owned();
-                                line_buf.drain(..=pos);
+                            raw_buf.extend_from_slice(&chunk);
+                            for line in drain_complete_lines(&mut raw_buf) {
                                 if let Some(data) = line.strip_prefix("data:") {
                                     for evt in translator.push_chat_data_line(data) {
                                         if tx.send(Ok(Bytes::from(evt))).await.is_err() {
-                                            break;
+                                            client_disconnected = true;
+                                            break 'outer;
                                         }
                                     }
                                 }
@@ -620,68 +715,52 @@ fn stream_sse_incremental(
                         }
                         Err(_) => {
                             failed = true;
-                            let err_evt = format!(
-                                "event: response.failed\ndata: {}\n\n",
-                                json!({
-                                    "type": "response.failed",
-                                    "error": { "code": "upstream_stream_interrupted", "message": "upstream stream interrupted" }
-                                })
-                            );
-                            let _ = tx.send(Ok(Bytes::from(err_evt))).await;
-                            break;
+                            let evt = translator.emit_failed("upstream stream interrupted");
+                            let _ = tx.send(Ok(Bytes::from(evt))).await;
+                            break 'outer;
                         }
                     }
                 }
-                if !failed {
-                    for evt in translator.finish() {
-                        let _ = tx.send(Ok(Bytes::from(evt))).await;
+                if !failed && !client_disconnected {
+                    if !raw_buf.is_empty() {
+                        let tail = String::from_utf8_lossy(&raw_buf).trim_end_matches('\r').to_owned();
+                        if let Some(data) = tail.strip_prefix("data:") {
+                            for evt in translator.push_chat_data_line(data) {
+                                if tx.send(Ok(Bytes::from(evt))).await.is_err() {
+                                    client_disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !client_disconnected {
+                        if translator.is_protocol_complete() {
+                            for evt in translator.finish() {
+                                if tx.send(Ok(Bytes::from(evt))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            failed = true;
+                            let evt = translator.emit_failed("upstream stream ended before completion");
+                            let _ = tx.send(Ok(Bytes::from(evt))).await;
+                        }
                     }
                 }
             }
             ApiDialect::AnthropicMessages => {
-                let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-                let start_evts = [
-                    format!(
-                        "event: message_start\ndata: {}\n\n",
-                        json!({ "type": "message_start", "message": { "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [], "usage": { "input_tokens": 0, "output_tokens": 0 } } })
-                    ),
-                    format!(
-                        "event: content_block_start\ndata: {}\n\n",
-                        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } })
-                    ),
-                ];
-                for e in start_evts {
-                    if tx.send(Ok(Bytes::from(e))).await.is_err() {
-                        break;
-                    }
-                }
-                let mut line_buf = String::new();
-                while let Some(item) = upstream_stream.next().await {
+                let mut translator = MessagesSseTranslator::new(model);
+                let mut raw_buf = Vec::<u8>::new();
+                'outer: while let Some(item) = upstream_stream.next().await {
                     match item {
                         Ok(chunk) => {
-                            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                            while let Some(pos) = line_buf.find('\n') {
-                                let line = line_buf[..pos].trim_end_matches('\r').to_owned();
-                                line_buf.drain(..=pos);
+                            raw_buf.extend_from_slice(&chunk);
+                            for line in drain_complete_lines(&mut raw_buf) {
                                 if let Some(data) = line.strip_prefix("data:") {
-                                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                                        if let Some(delta) = v
-                                            .get("choices")
-                                            .and_then(Value::as_array)
-                                            .and_then(|c| c.first())
-                                            .and_then(|c| c.get("delta"))
-                                            .and_then(|d| d.get("content"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            if !delta.is_empty() {
-                                                let evt = format!(
-                                                    "event: content_block_delta\ndata: {}\n\n",
-                                                    json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": delta } })
-                                                );
-                                                if tx.send(Ok(Bytes::from(evt))).await.is_err() {
-                                                    break;
-                                                }
-                                            }
+                                    for evt in translator.push_chat_data_line(data) {
+                                        if tx.send(Ok(Bytes::from(evt))).await.is_err() {
+                                            client_disconnected = true;
+                                            break 'outer;
                                         }
                                     }
                                 }
@@ -689,33 +768,42 @@ fn stream_sse_incremental(
                         }
                         Err(_) => {
                             failed = true;
-                            let _ = tx
-                                .send(Ok(Bytes::from(
-                                    "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream interrupted\"}}\n\n",
-                                )))
-                                .await;
-                            break;
+                            let evt = translator.emit_error("upstream stream interrupted");
+                            let _ = tx.send(Ok(Bytes::from(evt))).await;
+                            break 'outer;
                         }
                     }
                 }
-                if !failed {
-                    let end_evts = [
-                        format!(
-                            "event: content_block_stop\ndata: {}\n\n",
-                            json!({ "type": "content_block_stop", "index": 0 })
-                        ),
-                        format!(
-                            "event: message_delta\ndata: {}\n\n",
-                            json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 0 } })
-                        ),
-                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned(),
-                    ];
-                    for e in end_evts {
-                        let _ = tx.send(Ok(Bytes::from(e))).await;
+                if !failed && !client_disconnected {
+                    if !raw_buf.is_empty() {
+                        let tail = String::from_utf8_lossy(&raw_buf).trim_end_matches('\r').to_owned();
+                        if let Some(data) = tail.strip_prefix("data:") {
+                            for evt in translator.push_chat_data_line(data) {
+                                if tx.send(Ok(Bytes::from(evt))).await.is_err() {
+                                    client_disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !client_disconnected {
+                        if translator.is_protocol_complete() {
+                            for evt in translator.finish() {
+                                if tx.send(Ok(Bytes::from(evt))).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            failed = true;
+                            let evt = translator.emit_error("upstream stream ended before completion");
+                            let _ = tx.send(Ok(Bytes::from(evt))).await;
+                        }
                     }
                 }
             }
         }
+
+        drop(upstream_stream);
         let now = Utc::now().timestamp();
         if failed {
             let _ = state.ledger.mark_partial_failure(&challenge_id, now);

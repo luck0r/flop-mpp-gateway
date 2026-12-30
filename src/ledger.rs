@@ -80,6 +80,31 @@ impl PaymentLedger {
         })
     }
 
+    /// Startup crash recovery: transitions any abandoned `EXECUTING` claims left behind by an
+    /// unclean shutdown into `CREDIT_AVAILABLE` so customers are never trapped in
+    /// `payment_in_flight` forever.
+    pub fn recover_abandoned_executing(
+        &self,
+        max_retries: u32,
+        retry_credit_ttl_secs: u64,
+        now_unix: i64,
+    ) -> Result<usize, LedgerError> {
+        let mut conn = self.conn.lock().expect("ledger mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let expires_at = now_unix + retry_credit_ttl_secs as i64;
+        let updated = tx.execute(
+            "UPDATE payments
+             SET status = 'CREDIT_AVAILABLE',
+                 retries_remaining = CASE WHEN retries_remaining <= 0 THEN ?1 ELSE retries_remaining END,
+                 retry_expires_at = COALESCE(retry_expires_at, ?2),
+                 updated_at = ?3
+             WHERE status = 'EXECUTING'",
+            params![max_retries as i64, expires_at, now_unix],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Checks whether a previously verified payment has an active retry credit for the exact
     /// `(challenge_id, request_digest)` and atomically re-claims it for upstream execution.
     pub fn try_redeem_retry_credit(
@@ -90,16 +115,43 @@ impl PaymentLedger {
     ) -> Result<Option<(String, String)>, LedgerError> {
         let mut conn = self.conn.lock().expect("ledger mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, String, String, i64, Option<i64>)> = tx
+        struct PaymentRow {
+            status: String,
+            stored_digest: String,
+            tx_hash: String,
+            currency: String,
+            retries_remaining: i64,
+            retry_expires_at: Option<i64>,
+            updated_at: i64,
+        }
+        let row: Option<PaymentRow> = tx
             .query_row(
-                "SELECT status, request_digest, tx_hash, currency, retries_remaining, retry_expires_at
+                "SELECT status, request_digest, tx_hash, currency, retries_remaining, retry_expires_at, updated_at
                  FROM payments WHERE challenge_id = ?1",
                 params![challenge_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(PaymentRow {
+                        status: r.get(0)?,
+                        stored_digest: r.get(1)?,
+                        tx_hash: r.get(2)?,
+                        currency: r.get(3)?,
+                        retries_remaining: r.get(4)?,
+                        retry_expires_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
             )
             .optional()?;
 
-        let Some((status, stored_digest, tx_hash, currency, retries_remaining, retry_expires_at)) = row
+        let Some(PaymentRow {
+            status,
+            stored_digest,
+            tx_hash,
+            currency,
+            retries_remaining,
+            retry_expires_at,
+            updated_at,
+        }) = row
         else {
             tx.commit()?;
             return Ok(None);
@@ -120,6 +172,18 @@ impl PaymentLedger {
                          retries_remaining = retries_remaining - 1,
                          updated_at = ?2
                      WHERE challenge_id = ?1 AND status = 'CREDIT_AVAILABLE'",
+                    params![challenge_id, now_unix],
+                )?;
+                tx.commit()?;
+                Ok(Some((tx_hash, currency)))
+            }
+            // Lease timeout safety net: if an in-flight execution stalls past 600s without a
+            // terminal update, allow safe single-flight re-claim rather than wedging forever.
+            "EXECUTING" if now_unix.saturating_sub(updated_at) >= 600 => {
+                tx.execute(
+                    "UPDATE payments
+                     SET updated_at = ?2
+                     WHERE challenge_id = ?1 AND status = 'EXECUTING'",
                     params![challenge_id, now_unix],
                 )?;
                 tx.commit()?;

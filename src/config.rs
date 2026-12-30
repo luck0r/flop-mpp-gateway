@@ -92,8 +92,6 @@ pub struct UpstreamConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
-    #[serde(default)]
-    pub anthropic_base_url: Option<String>,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
     #[serde(default = "default_request_timeout_secs")]
@@ -195,9 +193,6 @@ impl GatewayConfig {
             validate_hex_address("tempo.mach_token", &self.tempo.mach_token)?;
         }
         validate_endpoint_url("upstream.base_url", &self.upstream.base_url)?;
-        if let Some(ref anth) = self.upstream.anthropic_base_url {
-            validate_endpoint_url("upstream.anthropic_base_url", anth)?;
-        }
         if self.pricing.default_max_output_tokens == 0
             || self.pricing.hard_max_output_tokens == 0
             || self.pricing.default_max_output_tokens > self.pricing.hard_max_output_tokens
