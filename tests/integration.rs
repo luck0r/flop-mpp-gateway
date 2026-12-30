@@ -1113,6 +1113,95 @@ async fn legacy_sqlite_migration_and_split_done_sse_delimiter() {
         text.ends_with("data: [DONE]\n\n"),
         "expected full [DONE] SSE delimiter, got: {text:?}"
     );
+
+    // 3. Unterminated `data: [DONE]\n` (without blank-line delimiter and without finish_reason)
+    // must surface an error on the downstream body stream rather than closing cleanly.
+    struct UnterminatedDoneUpstream;
+    impl FlopUpstream for UnterminatedDoneUpstream {
+        fn health_check(&self) -> BoxFuture<'_, Result<(), UpstreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, UpstreamError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn chat_completions(
+            &self,
+            _body: Value,
+            _stream: bool,
+            _idempotency_key: &str,
+        ) -> BoxFuture<'_, Result<UpstreamReply, UpstreamError>> {
+            Box::pin(async {
+                let chunks = vec![
+                    Ok(Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n",
+                    )),
+                    Ok(Bytes::from("data: [DONE]\n")),
+                ];
+                Ok(UpstreamReply::Sse(Box::pin(futures::stream::iter(chunks))))
+            })
+        }
+    }
+
+    let rpc2 = Arc::new(MockTempoRpc::new(TEMPO_MODERATO_CHAIN_ID));
+    let state2 = Arc::new(AppState {
+        config: test_config(),
+        ledger: PaymentLedger::open_in_memory().unwrap(),
+        tempo_rpc: rpc2.clone(),
+        upstream: Arc::new(UnterminatedDoneUpstream),
+    });
+    let app2 = build_router(state2);
+    let r402_2 = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo2 = parse_first_challenge(r402_2.headers()[header::WWW_AUTHENTICATE].to_str().unwrap());
+    let quoted2 = challenge_amount(&echo2);
+    let tx_hash2 = "0x8888888888888888888888888888888888888888888888888888888888888888";
+    rpc2.insert(
+        tx_hash2,
+        TxReceipt {
+            transaction_hash: tx_hash2.to_owned(),
+            status: "0x1".to_owned(),
+            block_number: Some("0x31".to_owned()),
+            logs: vec![make_transfer_log(
+                TEMPO_MODERATO_PATH_USD,
+                PAYER,
+                RECIPIENT,
+                quoted2,
+                attribution_memo(&echo2.id, REALM, None),
+                0,
+            )],
+        },
+    );
+    let resp2 = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    encode_credential(echo2, json!({ "type": "hash", "hash": tx_hash2 })),
+                )
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body_res = axum::body::to_bytes(resp2.into_body(), 1024 * 1024).await;
+    assert!(
+        body_res.is_err(),
+        "unterminated [DONE] without blank-line delimiter must yield stream error"
+    );
 }
 
 #[test]

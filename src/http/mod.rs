@@ -767,22 +767,12 @@ fn stream_sse_incremental(
                         }
                     }
                 }
-                if !failed && !client_disconnected && !raw_buf.is_empty() {
-                    let tail = String::from_utf8_lossy(&raw_buf)
-                        .trim_end_matches('\r')
-                        .to_owned();
-                    if let Some(data) = tail.strip_prefix("data:") {
-                        if data.trim() == "[DONE]" {
-                            saw_done_data = true;
-                        }
-                    }
-                }
-                if !(failed || client_disconnected || saw_done_data || saw_finish_reason) {
+                if !(failed || client_disconnected || done_event_complete || saw_finish_reason) {
                     failed = true;
                     let _ = tx
                         .send(Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
-                            "upstream stream ended before protocol completion",
+                            "upstream stream ended before complete protocol termination",
                         )))
                         .await;
                 }
