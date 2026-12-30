@@ -1,0 +1,47 @@
+[server]
+bind = "127.0.0.1:8080"
+realm = "flop-mpp.local"
+hmac_secret = "replace-with-32-byte-random-hex-secret-in-production"
+sqlite_path = "./flop-mpp-ledger.db"
+max_body_bytes = 2097152
+challenge_ttl_secs = 120
+retry_credit_ttl_secs = 300
+max_retry_credits = 3
+
+[tempo]
+# 42431 = Tempo Moderato Testnet, 4217 = Tempo Mainnet
+chain_id = 42431
+rpc_url = "https://rpc.moderato.tempo.xyz"
+# Receive-only treasury address (no private key needed on the gateway in v1)
+recipient = "0x1111111111111111111111111111111111111111"
+# Primary TIP-20 stablecoin (6 decimals):
+# Moderato PATH_USD = 0x20c0000000000000000000000000000000000000
+# Mainnet USDC      = 0x20C000000000000000000000b9537d11c60E8b50
+primary_token = "0x20c0000000000000000000000000000000000000"
+primary_token_symbol = "PATH_USD"
+# Optional: also emit a MACH challenge for passkey-delegated nanocode wallet_agent keys
+advertise_mach = true
+mach_token = "0x20c000000000000000000000f37de3740ADec032"
+rpc_timeout_secs = 10
+receipt_poll_timeout_secs = 10
+
+[pricing]
+# Default tariff in micro-USD (1e-6 USD) per 1M tokens
+default_input_micro_usd_per_1m = 500000
+default_output_micro_usd_per_1m = 1500000
+# Safety spread over base tariff (basis points: 500 = 5%)
+spread_bps = 500
+# Minimum charge per request in 6-decimal base units (1000 = $0.001)
+min_charge_base_units = 1000
+default_max_output_tokens = 2048
+hard_max_output_tokens = 8192
+
+[upstream]
+# Local flop proxy (`flop --network testnet proxy --port 3201`) or HTTPS FLOP broker
+base_url = "http://127.0.0.1:3201"
+# Optional bearer token if targeting FLOP broker or authenticated agent-proxy
+# api_key = "your-broker-key"
+connect_timeout_secs = 5
+request_timeout_secs = 120
+health_cache_secs = 5
+internal_retries = 1
